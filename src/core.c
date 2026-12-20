@@ -1,0 +1,633 @@
+#define _GNU_SOURCE
+#include "ephedrine.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
+#include <time.h>
+#include <unistd.h>
+
+/* Kernel linux_dirent64 layout for raw SYS_getdents64 */
+struct eph_linux_dirent64 {
+    uint64_t       d_ino;
+    int64_t        d_off;
+    unsigned short d_reclen;
+    unsigned char  d_type;
+    char           d_name[];
+};
+
+/* --- Built-in Phase 1 T1-T13 taxonomy (self-contained; matches data/techniques.yaml) --- */
+
+static const eph_technique_t g_techniques[] = {
+    {"T1",  "LKM module-list self-hiding",          "kernel_concealment"},
+    {"T2",  "Syscall-table hooking",                "kernel_hooking"},
+    {"T3",  "Syscall dispatcher call-site patching","kernel_hooking"},
+    {"T4",  "VFS file_operations hooking",          "kernel_hooking"},
+    {"T5",  "Inline function patching (KHOOK)",     "kernel_hooking"},
+    {"T6",  "Ftrace hooking",                       "kernel_hooking"},
+    {"T7",  "Kprobe / jprobe abuse",                "kernel_hooking"},
+    {"T8",  "eBPF hooking and backdoors",           "ebpf_rootkit"},
+    {"T9",  "Userland dynamic-linker hijacking",    "userland_rootkit"},
+    {"T10", "io_uring syscall evasion",             "behavioral_evasion"},
+    {"T11", "Rootkit persistence mechanisms",       "persistence"},
+    {"T12", "Covert control channels",              "command_and_control"},
+    {"T13", "Root privilege escalation hooks",      "privilege_escalation"},
+};
+
+const eph_technique_t *eph_find_technique(const char *id) {
+    if (!id) return NULL;
+    for (size_t i = 0; i < sizeof(g_techniques) / sizeof(g_techniques[0]); i++) {
+        if (strcmp(g_techniques[i].id, id) == 0) {
+            return &g_techniques[i];
+        }
+    }
+    return NULL;
+}
+
+/* --- Enum string mappings --- */
+
+const char *eph_engine_name(eph_engine_t engine) {
+    switch (engine) {
+    case EPH_ENGINE_CROSS_VIEW:       return "cross_view";
+    case EPH_ENGINE_KERNEL_INTEGRITY: return "kernel_integrity";
+    case EPH_ENGINE_BEHAVIORAL:       return "behavioral";
+    case EPH_ENGINE_PERSISTENCE:      return "persistence";
+    case EPH_ENGINE_OUT_OF_BAND:      return "out_of_band";
+    default:                          return "unknown";
+    }
+}
+
+int eph_engine_from_name(const char *name) {
+    if (!name) return -1;
+    for (int i = 0; i < EPH_ENGINE_COUNT; i++) {
+        if (strcmp(name, eph_engine_name((eph_engine_t)i)) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+const char *eph_severity_name(eph_severity_t sev) {
+    switch (sev) {
+    case EPH_SEV_INFO:     return "INFO";
+    case EPH_SEV_LOW:      return "LOW";
+    case EPH_SEV_MEDIUM:   return "MEDIUM";
+    case EPH_SEV_HIGH:     return "HIGH";
+    case EPH_SEV_CRITICAL: return "CRITICAL";
+    default:               return "UNKNOWN";
+    }
+}
+
+const char *eph_status_name(eph_run_status_t st) {
+    switch (st) {
+    case EPH_STATUS_OK:       return "OK";
+    case EPH_STATUS_DEGRADED: return "DEGRADED";
+    case EPH_STATUS_SKIPPED:  return "SKIPPED";
+    case EPH_STATUS_ERROR:    return "ERROR";
+    default:                  return "UNKNOWN";
+    }
+}
+
+/* --- String set --- */
+
+void eph_strset_init(eph_strset_t *set) {
+    memset(set, 0, sizeof(*set));
+}
+
+void eph_strset_free(eph_strset_t *set) {
+    if (!set) return;
+    for (size_t i = 0; i < set->count; i++) {
+        free(set->items[i]);
+    }
+    free(set->items);
+    memset(set, 0, sizeof(*set));
+}
+
+int eph_strset_add(eph_strset_t *set, const char *s) {
+    if (!set || !s) return -EINVAL;
+    if (set->count == set->cap) {
+        size_t new_cap = set->cap ? set->cap * 2 : 64;
+        char **grown = realloc(set->items, new_cap * sizeof(char *));
+        if (!grown) return -ENOMEM;
+        set->items = grown;
+        set->cap = new_cap;
+    }
+    char *dup = strdup(s);
+    if (!dup) return -ENOMEM;
+    set->items[set->count++] = dup;
+    set->sorted = false;
+    return 0;
+}
+
+static int cmp_strptr(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+void eph_strset_sort(eph_strset_t *set) {
+    if (!set || set->count < 2) {
+        if (set) set->sorted = true;
+        return;
+    }
+    qsort(set->items, set->count, sizeof(char *), cmp_strptr);
+    size_t write_idx = 1;
+    for (size_t i = 1; i < set->count; i++) {
+        if (strcmp(set->items[i], set->items[write_idx - 1]) == 0) {
+            free(set->items[i]);
+        } else {
+            set->items[write_idx++] = set->items[i];
+        }
+    }
+    set->count = write_idx;
+    set->sorted = true;
+}
+
+bool eph_strset_contains(const eph_strset_t *set, const char *s) {
+    if (!set || !s || set->count == 0) return false;
+    if (set->sorted) {
+        const char *key = s;
+        return bsearch(&key, set->items, set->count, sizeof(char *), cmp_strptr) != NULL;
+    }
+    for (size_t i = 0; i < set->count; i++) {
+        if (strcmp(set->items[i], s) == 0) return true;
+    }
+    return false;
+}
+
+/* --- Raw syscall I/O helpers --- */
+
+int eph_raw_openat(int dirfd, const char *path, int flags) {
+    long fd = syscall(SYS_openat, dirfd, path, flags | O_CLOEXEC, 0);
+    return (int)fd;
+}
+
+bool eph_raw_path_exists(const char *path) {
+    return syscall(SYS_faccessat, AT_FDCWD, path, F_OK) == 0;
+}
+
+int eph_raw_kill(pid_t pid, int sig) {
+    return (int)syscall(SYS_kill, pid, sig);
+}
+
+int eph_raw_read_file(const char *path, char **out_buf, size_t *out_len) {
+    if (!path || !out_buf) return -EINVAL;
+    *out_buf = NULL;
+    if (out_len) *out_len = 0;
+
+    int fd = eph_raw_openat(AT_FDCWD, path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return -errno;
+
+    size_t cap = 4096;
+    size_t len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        syscall(SYS_close, fd);
+        return -ENOMEM;
+    }
+
+    for (;;) {
+        if (len + 4096 >= cap) {
+            if (cap >= (64u * 1024u * 1024u)) {
+                break;
+            }
+            size_t new_cap = cap * 2;
+            char *grown = realloc(buf, new_cap);
+            if (!grown) {
+                free(buf);
+                syscall(SYS_close, fd);
+                return -ENOMEM;
+            }
+            buf = grown;
+            cap = new_cap;
+        }
+        long n = syscall(SYS_read, fd, buf + len, cap - len - 1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            int err = -errno;
+            free(buf);
+            syscall(SYS_close, fd);
+            return err;
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+
+    syscall(SYS_close, fd);
+    buf[len] = '\0';
+    *out_buf = buf;
+    if (out_len) *out_len = len;
+    return 0;
+}
+
+int eph_raw_list_dir(const char *path, eph_strset_t *out_names) {
+    if (!path || !out_names) return -EINVAL;
+
+    int fd = eph_raw_openat(AT_FDCWD, path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return -errno;
+
+    char buf[32768];
+    for (;;) {
+        long nread = syscall(SYS_getdents64, fd, buf, sizeof(buf));
+        if (nread < 0) {
+            int err = -errno;
+            syscall(SYS_close, fd);
+            return err;
+        }
+        if (nread == 0) break;
+
+        long bpos = 0;
+        while (bpos < nread) {
+            struct eph_linux_dirent64 *d = (struct eph_linux_dirent64 *)(buf + bpos);
+            if (d->d_reclen == 0) break;
+            if (strcmp(d->d_name, ".") != 0 && strcmp(d->d_name, "..") != 0) {
+                int rc = eph_strset_add(out_names, d->d_name);
+                if (rc < 0) {
+                    syscall(SYS_close, fd);
+                    return rc;
+                }
+            }
+            bpos += d->d_reclen;
+        }
+    }
+
+    syscall(SYS_close, fd);
+    eph_strset_sort(out_names);
+    return 0;
+}
+
+bool eph_is_numeric(const char *s) {
+    if (!s || *s == '\0') return false;
+    for (const char *p = s; *p; p++) {
+        if (!isdigit((unsigned char)*p)) return false;
+    }
+    return true;
+}
+
+void eph_fmt(char *dst, size_t cap, const char *fmt, ...) {
+    if (!dst || cap == 0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(dst, cap, fmt, ap);
+    va_end(ap);
+}
+
+/* --- Report management --- */
+
+void eph_report_init(eph_report_t *report) {
+    memset(report, 0, sizeof(*report));
+}
+
+void eph_report_free(eph_report_t *report) {
+    if (!report) return;
+    free(report->findings);
+    free(report->results);
+    memset(report, 0, sizeof(*report));
+}
+
+int eph_report_add_finding(eph_report_t *report,
+                           const char *detector_id,
+                           eph_engine_t engine,
+                           const char *technique_id,
+                           eph_severity_t severity,
+                           const char *title,
+                           const char *artifact,
+                           const char *detail) {
+    if (!report) return -EINVAL;
+    if (report->finding_count == report->finding_cap) {
+        size_t new_cap = report->finding_cap ? report->finding_cap * 2 : 32;
+        eph_finding_t *grown = realloc(report->findings, new_cap * sizeof(*grown));
+        if (!grown) return -ENOMEM;
+        report->findings = grown;
+        report->finding_cap = new_cap;
+    }
+    eph_finding_t *f = &report->findings[report->finding_count++];
+    memset(f, 0, sizeof(*f));
+    eph_fmt(f->detector_id, sizeof(f->detector_id), "%s", detector_id ? detector_id : "");
+    f->engine = engine;
+    eph_fmt(f->technique_id, sizeof(f->technique_id), "%s", technique_id ? technique_id : "");
+    f->severity = severity;
+    eph_fmt(f->title, sizeof(f->title), "%s", title ? title : "");
+    eph_fmt(f->artifact, sizeof(f->artifact), "%s", artifact ? artifact : "");
+    eph_fmt(f->detail, sizeof(f->detail), "%s", detail ? detail : "");
+    return 0;
+}
+
+int eph_report_add_result(eph_report_t *report, const eph_detector_result_t *res) {
+    if (!report || !res) return -EINVAL;
+    if (report->result_count == report->result_cap) {
+        size_t new_cap = report->result_cap ? report->result_cap * 2 : 16;
+        eph_detector_result_t *grown = realloc(report->results, new_cap * sizeof(*grown));
+        if (!grown) return -ENOMEM;
+        report->results = grown;
+        report->result_cap = new_cap;
+    }
+    report->results[report->result_count++] = *res;
+    return 0;
+}
+
+/* --- Load /proc/modules once into shared context --- */
+
+static int load_proc_modules(eph_ctx_t *ctx) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/modules", ctx->proc_root);
+
+    char *buf = NULL;
+    size_t len = 0;
+    int rc = eph_raw_read_file(path, &buf, &len);
+    if (rc < 0) return rc;
+
+    char *saveptr = NULL;
+    for (char *line = strtok_r(buf, "\n", &saveptr);
+         line != NULL;
+         line = strtok_r(NULL, "\n", &saveptr)) {
+        char *sp = strchr(line, ' ');
+        if (sp) *sp = '\0';
+        if (*line != '\0') {
+            eph_strset_add(&ctx->proc_modules, line);
+        }
+    }
+    free(buf);
+    eph_strset_sort(&ctx->proc_modules);
+    ctx->proc_modules_loaded = true;
+    return 0;
+}
+
+/* --- Context lifecycle --- */
+
+void eph_ctx_defaults(eph_ctx_t *ctx) {
+    memset(ctx, 0, sizeof(*ctx));
+    snprintf(ctx->proc_root, sizeof(ctx->proc_root), "/proc");
+    snprintf(ctx->sys_root, sizeof(ctx->sys_root), "/sys");
+    snprintf(ctx->etc_root, sizeof(ctx->etc_root), "/etc");
+    ctx->engine_filter = -1;
+}
+
+int eph_ctx_init(eph_ctx_t *ctx) {
+    if (!ctx) return -EINVAL;
+
+    ctx->euid = geteuid();
+    ctx->is_root = (ctx->euid == 0);
+
+    struct utsname uts;
+    if (uname(&uts) == 0) {
+        snprintf(ctx->kernel_release, sizeof(ctx->kernel_release), "%s", uts.release);
+        snprintf(ctx->arch, sizeof(ctx->arch), "%s", uts.machine);
+    } else {
+        snprintf(ctx->kernel_release, sizeof(ctx->kernel_release), "unknown");
+        snprintf(ctx->arch, sizeof(ctx->arch), "unknown");
+    }
+
+    eph_strset_init(&ctx->proc_modules);
+    int rc = load_proc_modules(ctx);
+    if (rc < 0 && ctx->debug) {
+        fprintf(stderr, "[debug] failed to load %s/modules: %s\n",
+                ctx->proc_root, strerror(-rc));
+    }
+
+    char ks_path[512];
+    if (ctx->kallsyms_path[0] != '\0') {
+        snprintf(ks_path, sizeof(ks_path), "%s", ctx->kallsyms_path);
+    } else {
+        snprintf(ks_path, sizeof(ks_path), "%s/kallsyms", ctx->proc_root);
+    }
+    rc = eph_kallsyms_load(&ctx->kallsyms, ks_path);
+    if (rc < 0 && ctx->debug) {
+        fprintf(stderr, "[debug] failed to load kallsyms from %s: %s\n",
+                ks_path, strerror(-rc));
+    }
+    return 0;
+}
+
+void eph_ctx_free(eph_ctx_t *ctx) {
+    if (!ctx) return;
+    eph_strset_free(&ctx->proc_modules);
+    eph_kallsyms_free(&ctx->kallsyms);
+}
+
+/* --- Detector registry & orchestration --- */
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+typedef const eph_detector_t *(*eph_registry_fn)(size_t *count);
+
+static const eph_registry_fn g_registries[] = {
+    eph_cross_view_detectors,
+    eph_kernel_integrity_detectors,
+    eph_persistence_detectors,
+    eph_behavioral_detectors,
+    eph_out_of_band_detectors,
+};
+
+void eph_list_detectors(void) {
+    printf("%-28s %-18s %-14s %-5s %s\n",
+           "DETECTOR ID", "ENGINE", "TECHNIQUES", "ROOT", "DESCRIPTION");
+    printf("%-28s %-18s %-14s %-5s %s\n",
+           "----------------------------", "------------------",
+           "--------------", "-----", "-----------");
+    for (size_t r = 0; r < sizeof(g_registries) / sizeof(g_registries[0]); r++) {
+        size_t count = 0;
+        const eph_detector_t *dets = g_registries[r](&count);
+        for (size_t i = 0; i < count; i++) {
+            printf("%-28s %-18s %-14s %-5s %s\n",
+                   dets[i].id,
+                   eph_engine_name(dets[i].engine),
+                   dets[i].techniques,
+                   dets[i].needs_root ? "yes" : "no",
+                   dets[i].description);
+        }
+    }
+}
+
+void eph_list_techniques(void) {
+    printf("%-6s %-24s %s\n", "ID", "CLASS", "NAME");
+    printf("%-6s %-24s %s\n", "------", "------------------------", "----");
+    for (size_t i = 0; i < sizeof(g_techniques) / sizeof(g_techniques[0]); i++) {
+        printf("%-6s %-24s %s\n",
+               g_techniques[i].id,
+               g_techniques[i].class_name,
+               g_techniques[i].name);
+    }
+}
+
+void eph_run_detectors(const eph_ctx_t *ctx, eph_report_t *report) {
+    for (size_t r = 0; r < sizeof(g_registries) / sizeof(g_registries[0]); r++) {
+        size_t count = 0;
+        const eph_detector_t *dets = g_registries[r](&count);
+        for (size_t i = 0; i < count; i++) {
+            const eph_detector_t *det = &dets[i];
+
+            if (ctx->engine_filter >= 0 && (int)det->engine != ctx->engine_filter) {
+                continue;
+            }
+            if (ctx->detector_filter[0] != '\0' &&
+                strcmp(ctx->detector_filter, det->id) != 0) {
+                continue;
+            }
+
+            eph_detector_result_t res;
+            memset(&res, 0, sizeof(res));
+            eph_fmt(res.detector_id, sizeof(res.detector_id), "%s", det->id);
+            res.engine = det->engine;
+            res.status = EPH_STATUS_OK;
+
+            size_t before = report->finding_count;
+            double t0 = now_ms();
+            if (ctx->debug) {
+                fprintf(stderr, "[debug] running detector %s (%s)\n",
+                        det->id, eph_engine_name(det->engine));
+            }
+            int rc = det->run(ctx, report, &res);
+            res.duration_ms = now_ms() - t0;
+            res.findings_count = report->finding_count - before;
+            if (rc < 0 && res.status == EPH_STATUS_OK) {
+                res.status = EPH_STATUS_ERROR;
+                if (res.status_note[0] == '\0') {
+                    eph_fmt(res.status_note, sizeof(res.status_note),
+                            "error: %s", strerror(-rc));
+                }
+            }
+            eph_report_add_result(report, &res);
+        }
+    }
+}
+
+/* --- Text and JSON output --- */
+
+void eph_report_print_text(const eph_ctx_t *ctx, const eph_report_t *report) {
+    printf("Ephedrine %s | kernel %s (%s) | euid=%u (%s)\n",
+           EPHEDRINE_VERSION,
+           ctx->kernel_release,
+           ctx->arch,
+           (unsigned)ctx->euid,
+           ctx->is_root ? "privileged" : "unprivileged - some checks degraded");
+    printf("========================================================================\n");
+
+    printf("\nDetectors (%zu run):\n", report->result_count);
+    for (size_t i = 0; i < report->result_count; i++) {
+        const eph_detector_result_t *r = &report->results[i];
+        printf("  [%-8s] %-26s (%-16s) findings=%zu  %.1fms",
+               eph_status_name(r->status),
+               r->detector_id,
+               eph_engine_name(r->engine),
+               r->findings_count,
+               r->duration_ms);
+        if (r->status_note[0] != '\0') {
+            printf("  -- %s", r->status_note);
+        }
+        printf("\n");
+    }
+
+    size_t sev_counts[5] = {0};
+    for (size_t i = 0; i < report->finding_count; i++) {
+        if ((int)report->findings[i].severity >= 0 &&
+            report->findings[i].severity <= EPH_SEV_CRITICAL) {
+            sev_counts[report->findings[i].severity]++;
+        }
+    }
+
+    printf("\nFindings (%zu total: CRITICAL=%zu HIGH=%zu MEDIUM=%zu LOW=%zu INFO=%zu):\n",
+           report->finding_count,
+           sev_counts[EPH_SEV_CRITICAL],
+           sev_counts[EPH_SEV_HIGH],
+           sev_counts[EPH_SEV_MEDIUM],
+           sev_counts[EPH_SEV_LOW],
+           sev_counts[EPH_SEV_INFO]);
+
+    if (report->finding_count == 0) {
+        printf("  None.\n");
+        return;
+    }
+
+    for (size_t i = 0; i < report->finding_count; i++) {
+        const eph_finding_t *f = &report->findings[i];
+        const eph_technique_t *tech = eph_find_technique(f->technique_id);
+        printf("\n  [%s] %s (%s%s%s) via %s\n",
+               eph_severity_name(f->severity),
+               f->title,
+               f->technique_id,
+               tech ? ": " : "",
+               tech ? tech->name : "",
+               f->detector_id);
+        if (f->artifact[0] != '\0') {
+            printf("    artifact: %s\n", f->artifact);
+        }
+        if (f->detail[0] != '\0') {
+            printf("    detail:   %s\n", f->detail);
+        }
+    }
+    printf("\n");
+}
+
+static void print_json_escaped(const char *s) {
+    putchar('"');
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            switch (*p) {
+            case '"':  fputs("\\\"", stdout); break;
+            case '\\': fputs("\\\\", stdout); break;
+            case '\b': fputs("\\b", stdout);  break;
+            case '\f': fputs("\\f", stdout);  break;
+            case '\n': fputs("\\n", stdout);  break;
+            case '\r': fputs("\\r", stdout);  break;
+            case '\t': fputs("\\t", stdout);  break;
+            default:
+                if (*p < 0x20) {
+                    printf("\\u%04x", *p);
+                } else {
+                    putchar((int)*p);
+                }
+                break;
+            }
+        }
+    }
+    putchar('"');
+}
+
+void eph_report_print_json(const eph_ctx_t *ctx, const eph_report_t *report) {
+    printf("{\n");
+    printf("  \"version\": "); print_json_escaped(EPHEDRINE_VERSION); printf(",\n");
+    printf("  \"kernel\": "); print_json_escaped(ctx->kernel_release); printf(",\n");
+    printf("  \"arch\": "); print_json_escaped(ctx->arch); printf(",\n");
+    printf("  \"euid\": %u,\n", (unsigned)ctx->euid);
+    printf("  \"privileged\": %s,\n", ctx->is_root ? "true" : "false");
+
+    printf("  \"detectors\": [\n");
+    for (size_t i = 0; i < report->result_count; i++) {
+        const eph_detector_result_t *r = &report->results[i];
+        printf("    {\"id\": "); print_json_escaped(r->detector_id);
+        printf(", \"engine\": "); print_json_escaped(eph_engine_name(r->engine));
+        printf(", \"status\": "); print_json_escaped(eph_status_name(r->status));
+        printf(", \"findings\": %zu, \"duration_ms\": %.2f, \"note\": ",
+               r->findings_count, r->duration_ms);
+        print_json_escaped(r->status_note);
+        printf("}%s\n", (i + 1 < report->result_count) ? "," : "");
+    }
+    printf("  ],\n");
+
+    printf("  \"findings\": [\n");
+    for (size_t i = 0; i < report->finding_count; i++) {
+        const eph_finding_t *f = &report->findings[i];
+        printf("    {\"detector\": "); print_json_escaped(f->detector_id);
+        printf(", \"engine\": "); print_json_escaped(eph_engine_name(f->engine));
+        printf(", \"technique\": "); print_json_escaped(f->technique_id);
+        printf(", \"severity\": "); print_json_escaped(eph_severity_name(f->severity));
+        printf(", \"title\": "); print_json_escaped(f->title);
+        printf(", \"artifact\": "); print_json_escaped(f->artifact);
+        printf(", \"detail\": "); print_json_escaped(f->detail);
+        printf("}%s\n", (i + 1 < report->finding_count) ? "," : "");
+    }
+    printf("  ]\n");
+    printf("}\n");
+}

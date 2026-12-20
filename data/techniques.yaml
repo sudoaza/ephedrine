@@ -1,0 +1,463 @@
+version: 1
+project: ephedrine
+phase: 1
+description: >
+  Phase 1 Linux rootkit technique taxonomy (T1-T13) for Ephedrine.
+  Maps each technique class to kernel viability, hook targets, observable
+  artifacts, telemetry sources, detector modules, evasion variants, and
+  known false-positive considerations.
+
+techniques:
+  - id: T1
+    name: LKM module-list self-hiding
+    class: kernel_concealment
+    examples:
+      - Diamorphine
+      - Reptile
+      - KoviD
+    kernel_versions: "2.6.x - 7.x"
+    architectures:
+      - x86
+      - x86_64
+      - arm
+      - arm64
+    hook_targets:
+      - "THIS_MODULE->list (list_del)"
+      - "THIS_MODULE->mkobj.kobj (kobject_del)"
+      - "THIS_MODULE->sect_attrs"
+    artifacts:
+      - "Module present in /sys/module/<name>/initstate but absent from /proc/modules"
+      - "Symbols tagged [<name>] in /proc/kallsyms absent from /proc/modules"
+      - "Kernel taint flags O (out-of-tree) / E (unsigned)"
+    required_telemetry:
+      - /proc/modules
+      - /sys/module
+      - /proc/kallsyms
+      - /proc/sys/kernel/tainted
+      - memory_dump
+    detector_module:
+      - cross_view.cv_proc_sysfs_modules
+      - kernel_integrity.ki_kallsyms_modules
+      - out_of_band.oob_syscall_table
+    evasion_variants:
+      - "KoviD deletes both module list entry and sysfs kobject, defeating proc-vs-sysfs diff"
+      - "Stripping/scrubbing kallsyms entries or hiding behind ftrace"
+    false_positive_notes:
+      - "Built-in kernel modules appear under /sys/module/ without initstate/coresize/refcnt; filter to loadable modules."
+      - "Short race window while a legitimate module is loading or unloading."
+
+  - id: T2
+    name: Syscall-table hooking
+    class: kernel_hooking
+    examples:
+      - Diamorphine
+      - PUMAKIT
+      - Legacy LKM rootkits
+    kernel_versions: "2.6.x - 6.8 (x86_64); hybrid on 6.9+"
+    architectures:
+      - x86
+      - x86_64
+      - arm
+      - arm64
+    hook_targets:
+      - sys_call_table
+      - __x64_sys_getdents
+      - __x64_sys_getdents64
+      - __x64_sys_kill
+    artifacts:
+      - "sys_call_table pointer resolving outside core kernel _text.._etext"
+      - "Filtered /proc PIDs present in cgroup.procs"
+      - "Directory nlink mismatch or missing directory entries vs raw disk"
+      - "CR0 WP disable or writable vmap alias"
+    required_telemetry:
+      - /proc
+      - /sys/fs/cgroup
+      - /proc/kallsyms
+      - vmlinux_or_system_map
+      - memory_dump
+    detector_module:
+      - cross_view.cv_proc_cgroup_procs
+      - kernel_integrity.ki_kallsyms_modules
+      - out_of_band.oob_syscall_table
+    evasion_variants:
+      - "Dispatcher call-site patching on kernels >= 6.9 (see T3)"
+      - "Hooking cgroupfs reads in addition to procfs getdents"
+    false_positive_notes:
+      - "Short-lived processes exiting between cgroup.procs and /proc scans; re-verify PID liveness with kill(pid, 0)."
+
+  - id: T3
+    name: Syscall dispatcher call-site patching
+    class: kernel_hooking
+    examples:
+      - "Diamorphine (FlipSwitch on kernels >= 6.9)"
+    kernel_versions: "6.9+"
+    architectures:
+      - x86
+      - x86_64
+    hook_targets:
+      - x64_sys_call
+      - ia32_sys_call
+    artifacts:
+      - "Modified indirect/direct call instruction inside x64_sys_call dispatcher"
+      - "Kernel text hash deviation vs unstripped vmlinux"
+      - "Hidden PIDs/files observable via cross-view detectors"
+    required_telemetry:
+      - vmlinux_text
+      - /sys/fs/cgroup
+      - memory_dump
+    detector_module:
+      - cross_view.cv_proc_cgroup_procs
+      - out_of_band.oob_dispatcher_prologues
+    evasion_variants:
+      - "Patching only specific switch-case targets while leaving sys_call_table untouched"
+    false_positive_notes:
+      - "Kernel alternatives, static_call patching, and livepatches legitimately modify kernel text; account for CONFIG_LIVEPATCH and kpatch."
+
+  - id: T4
+    name: VFS file_operations hooking
+    class: kernel_hooking
+    examples:
+      - Suterusu
+      - Adore-NG
+    kernel_versions: "2.6.x - 7.x"
+    architectures:
+      - x86
+      - x86_64
+      - arm
+      - arm64
+    hook_targets:
+      - proc_root_operations.iterate_shared
+      - proc_pid_operations
+      - "filesystem file_operations (readdir / iterate_shared)"
+      - tcp4_seq_show / tcp6_seq_show
+    artifacts:
+      - "VFS file_operations function pointers pointing into module address space"
+      - "Mismatch between /proc listing and cgroup.procs"
+      - "Mismatch between live filesystem listing and offline debugfs/raw image"
+      - "Mismatch between /proc/net/* and external packet capture"
+    required_telemetry:
+      - /proc
+      - /sys/fs/cgroup
+      - offline_filesystem
+      - external_pcap
+      - memory_dump
+    detector_module:
+      - cross_view.cv_proc_cgroup_procs
+      - out_of_band.oob_vfs_ops_integrity
+    evasion_variants:
+      - "Hooking single mount superblock or specific directory inode operations"
+    false_positive_notes:
+      - "Legitimate filesystem kernel modules (FUSE, ZFS, overlayfs, NFS) own their own file_operations pointers; validate against expected filesystem owner."
+
+  - id: T5
+    name: Inline function patching (KHOOK)
+    class: kernel_hooking
+    examples:
+      - Reptile
+    kernel_versions: "3.x - 6.x (mitigated by lockdown / strict W^X)"
+    architectures:
+      - x86
+      - x86_64
+    hook_targets:
+      - sys_kill
+      - vfs_read
+      - tcp4_seq_show
+      - ip_rcv
+    artifacts:
+      - "JMP/trampoline bytes written into kernel function prologues"
+      - "KHOOK symbols or module artifacts on disk (/reptile, /lib/udev/reptile)"
+      - "Kernel threads spawning userland shells"
+    required_telemetry:
+      - vmlinux_text
+      - /proc/kallsyms
+      - /proc/sys/kernel/tainted
+      - /etc/udev/rules.d
+      - memory_dump
+    detector_module:
+      - kernel_integrity.ki_kallsyms_modules
+      - kernel_integrity.ki_ftrace_kprobes_taint
+      - behavioral.bh_kthread_lineage
+      - persistence.pe_loader_paths
+    evasion_variants:
+      - "Mid-function patching instead of first-byte prologue patching"
+      - "Using ftrace trampolines instead of manual inline JMPs"
+    false_positive_notes:
+      - "Ftrace mcount/fentry NOP-to-CALL rewriting, kprobes INT3/JMP optimization, and kernel livepatch modify function prologues legitimately."
+
+  - id: T6
+    name: Ftrace hooking
+    class: kernel_hooking
+    examples:
+      - KoviD
+      - PUMAKIT
+      - Singularity
+    kernel_versions: "4.x - 7.x"
+    architectures:
+      - x86
+      - x86_64
+      - arm
+      - arm64
+    hook_targets:
+      - filldir / filldir64
+      - __x64_sys_getdents64
+      - __x64_sys_kill
+      - __x64_sys_rmdir
+      - tcp4_seq_show
+    artifacts:
+      - "Sensitive functions listed in /sys/kernel/tracing/enabled_functions"
+      - "Registered ftrace_ops callbacks pointing to hidden or untrusted modules"
+      - "Sysfs and /proc/modules both missing the owning module"
+    required_telemetry:
+      - /sys/kernel/tracing/enabled_functions
+      - /sys/kernel/debug/tracing/enabled_functions
+      - memory_dump
+    detector_module:
+      - kernel_integrity.ki_ftrace_kprobes_taint
+      - cross_view.cv_proc_cgroup_procs
+      - out_of_band.oob_dispatcher_prologues
+    evasion_variants:
+      - "Hooking tracefs read callbacks to hide entries from enabled_functions"
+      - "Evading BPF-based anti-rootkit scanners by disabling/filtering bpf calls"
+    false_positive_notes:
+      - "Legitimate observability tools (perf, bpftrace, ftrace, livepatch, EDR agents) register ftrace callbacks on kernel functions."
+
+  - id: T7
+    name: Kprobe / jprobe abuse
+    class: kernel_hooking
+    examples:
+      - "Diamorphine (transient kallsyms_lookup_name lookup)"
+      - "Kprobe-based LKM rootkits"
+    kernel_versions: "2.6.x - 7.x (jprobes removed in 4.15)"
+    architectures:
+      - x86
+      - x86_64
+      - arm
+      - arm64
+    hook_targets:
+      - kallsyms_lookup_name
+      - syscall handlers and VFS functions
+    artifacts:
+      - "Active entries in /sys/kernel/debug/kprobes/list"
+      - "Transient kprobe registration messages in kernel log"
+      - "Module load events correlated with kprobe registration"
+    required_telemetry:
+      - /sys/kernel/debug/kprobes/list
+      - /dev/kmsg
+      - auditd_or_ebpf_module_load
+    detector_module:
+      - kernel_integrity.ki_ftrace_kprobes_taint
+      - behavioral.bh_audit_iouring_dmesg
+    evasion_variants:
+      - "Immediate unregister_kprobe() after resolving kallsyms_lookup_name leaves no persistent list entry"
+    false_positive_notes:
+      - "SystemTap, perf, BCC, bpftrace, and monitoring agents routinely attach kprobes."
+
+  - id: T8
+    name: eBPF hooking and backdoors
+    class: ebpf_rootkit
+    examples:
+      - TripleCross
+      - Boopkit
+      - ebpfkit
+    kernel_versions: "4.18 - 7.x"
+    architectures:
+      - x86
+      - x86_64
+      - arm64
+    hook_targets:
+      - "tracepoint/syscalls/sys_enter_execve"
+      - "tracepoint/syscalls/sys_exit_getdents64"
+      - "XDP / TC (sched_cls) network hooks"
+      - "socket / kprobe / fentry hooks"
+    artifacts:
+      - "Unexpected eBPF programs and maps via bpf() GET_NEXT_ID enumeration"
+      - "Kernel log warning: bpf_probe_write_user helper used"
+      - "Audit records of bpf() syscalls from unexpected processes"
+      - "Paired LD_PRELOAD / /etc/ld.so.preload persistence (TripleCross)"
+    required_telemetry:
+      - libbpf_prog_map_enum
+      - /dev/kmsg
+      - /proc/sys/kernel/unprivileged_bpf_disabled
+      - ebpf_sys_enter_bpf
+    detector_module:
+      - kernel_integrity.ki_ebpf_inventory
+      - behavioral.bh_audit_iouring_dmesg
+      - persistence.pe_ld_preload
+    evasion_variants:
+      - "Hooking sys_bpf or get_next_id to conceal eBPF programs from bpftool/libbpf"
+    false_positive_notes:
+      - "systemd, Docker, Cilium, Falco, firewalld/nftables, and tracing tools load legitimate eBPF programs; baseline expected program names and types."
+
+  - id: T9
+    name: Userland dynamic-linker hijacking
+    class: userland_rootkit
+    examples:
+      - Azazel
+      - JynxKit
+      - Jynx2
+      - Beurk
+      - Symbiote
+    kernel_versions: "All Linux versions"
+    architectures:
+      - x86
+      - x86_64
+      - arm
+      - arm64
+    hook_targets:
+      - /etc/ld.so.preload
+      - "LD_PRELOAD / LD_AUDIT environment variables"
+      - "libc readdir / readdir64 / open / fopen / connect / accept"
+    artifacts:
+      - "Non-empty /etc/ld.so.preload"
+      - "Processes with LD_PRELOAD or LD_AUDIT in /proc/<pid>/environ"
+      - "Shared objects mapped from /tmp, /dev/shm, /var/tmp, or deleted paths in /proc/<pid>/maps"
+      - "Divergence between libc readdir() and raw SYS_getdents64"
+    required_telemetry:
+      - /etc/ld.so.preload
+      - /proc/*/environ
+      - /proc/*/maps
+      - raw_getdents64_vs_libc_readdir
+    detector_module:
+      - persistence.pe_ld_preload
+      - cross_view.cv_libc_vs_syscall_dir
+    evasion_variants:
+      - "Patching ld-linux.so binary directly to rename /etc/ld.so.preload"
+      - "Hiding /etc/ld.so.preload via interposed open/stat (defeated by raw syscalls / static binary)"
+    false_positive_notes:
+      - "Memory profilers (jemalloc/tcmalloc), Steam/MangoHud, fakeroot, or hardened_malloc may legitimately use LD_PRELOAD."
+
+  - id: T10
+    name: io_uring syscall evasion
+    class: behavioral_evasion
+    examples:
+      - RingReaper
+      - Curing
+    kernel_versions: "5.1+"
+    architectures:
+      - x86
+      - x86_64
+      - arm64
+    hook_targets:
+      - io_uring_setup
+      - io_uring_enter
+      - io_uring_register
+    artifacts:
+      - "Unexpected processes holding anon_inode:[io_uring] file descriptors"
+      - "Large to_submit batches in sys_enter_io_uring_enter"
+      - "Network or file I/O occurring with minimal read/write/connect syscall telemetry"
+    required_telemetry:
+      - /proc/*/fd
+      - auditd_io_uring_rules
+      - ebpf_sys_enter_io_uring_enter
+    detector_module:
+      - behavioral.bh_audit_iouring_dmesg
+      - behavioral.ebpf_sensor
+    evasion_variants:
+      - "SQPOLL mode avoids repeated io_uring_enter calls after ring setup"
+    false_positive_notes:
+      - "Databases (PostgreSQL, ScyllaDB, RocksDB), QEMU, high-throughput proxies, and modern Node/Rust async runtimes legitimately use io_uring."
+
+  - id: T11
+    name: Rootkit persistence mechanisms
+    class: persistence
+    examples:
+      - "Reptile (udev rules)"
+      - "KoviD (Volundr)"
+      - "Singularity (modules-load.d)"
+    kernel_versions: "All Linux versions"
+    architectures:
+      - x86
+      - x86_64
+      - arm
+      - arm64
+    hook_targets:
+      - /etc/modules
+      - /etc/modules-load.d/*
+      - /etc/modprobe.d/*
+      - /etc/udev/rules.d/*
+      - /etc/systemd/system/*
+    artifacts:
+      - "Udev RUN+= rules invoking shells, insmod, or paths under /lib/udev/reptile or /tmp"
+      - "Modprobe install directives executing arbitrary binaries or loading unsigned modules"
+      - "Suspicious .ko or .so artifacts in /tmp, /dev/shm, /var/tmp, or hidden directories"
+    required_telemetry:
+      - /etc/modules
+      - /etc/modules-load.d
+      - /etc/modprobe.d
+      - /etc/udev/rules.d
+      - /etc/ld.so.preload
+    detector_module:
+      - persistence.pe_loader_paths
+      - persistence.pe_ld_preload
+    evasion_variants:
+      - "Timestomping or hiding persistence files via active VFS/getdents hooks (requires offline FIM)"
+    false_positive_notes:
+      - "Hardware drivers (NVIDIA, VirtualBox, WireGuard, udev peripheral rules) legitimately populate modprobe.d and udev/rules.d."
+
+  - id: T12
+    name: Covert control channels
+    class: command_and_control
+    examples:
+      - "Diamorphine (signals 31, 63, 64)"
+      - "KoviD (kill -SIGCONT 666, /proc interface)"
+      - "PUMAKIT (rmdir control channel)"
+      - "Reptile / Boopkit (magic packet / port knocking)"
+    kernel_versions: "All Linux versions"
+    architectures:
+      - x86
+      - x86_64
+      - arm
+      - arm64
+    hook_targets:
+      - sys_kill
+      - sys_rmdir
+      - ip_rcv / XDP / TC
+      - custom /proc entries
+    artifacts:
+      - "kill() syscalls with signals 31, 63, 64 or unusual real-time signals 32-64"
+      - "Unexpected rmdir() calls with magic paths from privileged processes"
+      - "Kernel threads spawning userland shells or network tools"
+    required_telemetry:
+      - ebpf_sys_enter_kill
+      - auditd_kill_rmdir_rules
+      - /proc/*/stat
+      - external_pcap
+    detector_module:
+      - behavioral.bh_kthread_lineage
+      - behavioral.bh_audit_iouring_dmesg
+      - behavioral.ebpf_sensor
+    evasion_variants:
+      - "Customizing signal numbers or magic prefixes at rootkit compile time"
+    false_positive_notes:
+      - "JVM, Go runtime, glibc NPTL (SIGRTMIN/32-34), and POSIX timers use real-time signals legitimately."
+
+  - id: T13
+    name: Root privilege escalation hooks
+    class: privilege_escalation
+    examples:
+      - "Diamorphine (signal 64 -> commit_creds)"
+      - "KoviD (kill -SIGCONT 666)"
+      - "PUMAKIT (rmdir privesc)"
+    kernel_versions: "All Linux versions"
+    architectures:
+      - x86
+      - x86_64
+      - arm
+      - arm64
+    hook_targets:
+      - prepare_creds / commit_creds
+      - sys_kill / sys_rmdir
+    artifacts:
+      - "Non-root process transitioning to UID/EUID 0 without execve of a setuid binary"
+      - "Control signal (e.g., kill -64) immediately preceding UID 0 transition"
+    required_telemetry:
+      - ebpf_sys_enter_kill
+      - ebpf_commit_creds
+      - auditd_kill_and_cred_rules
+    detector_module:
+      - behavioral.bh_audit_iouring_dmesg
+      - behavioral.ebpf_sensor
+    evasion_variants:
+      - "Direct cred struct overwrite without calling commit_creds()"
+    false_positive_notes:
+      - "sudo, su, pkexec, passwd, and container runtimes legitimately escalate credentials via expected binaries."

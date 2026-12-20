@@ -1,0 +1,235 @@
+version: 1
+project: ephedrine
+phase: 1
+description: >
+  Phase 1 test-corpus inventory of open-source Linux rootkits for Ephedrine
+  validation, dirty-VM lab testing, and coverage-matrix tracking.
+
+rootkits:
+  - id: diamorphine
+    name: Diamorphine
+    class: lkm_syscall_dispatcher
+    source_url: "https://github.com/m0nad/Diamorphine"
+    build_instructions: "make && insmod diamorphine.ko"
+    supported_kernels: "2.6.x - 7.x (x86/x86_64/ARM/ARM64)"
+    expected_techniques: [T1, T2, T3, T7, T12, T13]
+    ground_truth_artifacts:
+      - "/sys/module/diamorphine/initstate present while absent from /proc/modules"
+      - "/proc/kallsyms symbols: diamorphine, hacked_getdents64, hacked_kill, module_hide"
+      - "Files/dirs prefixed with diamorphine_secret hidden from getdents64"
+      - "Control signals: 31 (toggle PID hide), 63 (toggle module hide), 64 (give_root)"
+    primary_detectors:
+      - cross_view.cv_proc_sysfs_modules
+      - cross_view.cv_proc_cgroup_procs
+      - kernel_integrity.ki_kallsyms_modules
+      - behavioral.ebpf_sensor
+    blind_spots:
+      - "Transient kprobe for kallsyms_lookup_name is unregistered immediately after init"
+
+  - id: reptile
+    name: Reptile
+    class: lkm_inline_khook
+    source_url: "https://github.com/f0rb1dd3n/Reptile"
+    build_instructions: "Build via setup.sh in isolated dirty VM"
+    supported_kernels: "3.x - 5.x (x86/x86_64)"
+    expected_techniques: [T1, T4, T5, T11, T12, T13]
+    ground_truth_artifacts:
+      - "Inline JMP prologues via KHOOK on sys_kill, vfs_read, tcp4_seq_show, ip_rcv"
+      - "Disk/persistence artifacts: /reptile, /lib/udev/reptile, udev rules"
+      - "Kernel threads executing userland commands / reverse shell"
+    primary_detectors:
+      - kernel_integrity.ki_kallsyms_modules
+      - persistence.pe_loader_paths
+      - behavioral.bh_kthread_lineage
+      - out_of_band.oob_dispatcher_prologues
+    blind_spots:
+      - "Local /proc/net checks miss hidden connections; requires external pcap"
+
+  - id: kovid
+    name: KoviD
+    class: lkm_ftrace
+    source_url: "https://github.com/carloslack/KoviD"
+    build_instructions: "make in isolated dirty VM with kernel headers"
+    supported_kernels: "4.x - 6.x (x86_64)"
+    expected_techniques: [T1, T6, T11, T12, T13]
+    ground_truth_artifacts:
+      - "Hidden from both /proc/modules and /sys/module"
+      - "Ftrace hooks on filldir/filldir64 and syscall handlers"
+      - "Root escalation via kill -SIGCONT 666; Volundr persistence"
+    primary_detectors:
+      - kernel_integrity.ki_ftrace_kprobes_taint
+      - kernel_integrity.ki_kallsyms_modules
+      - cross_view.cv_proc_cgroup_procs
+      - out_of_band.oob_dispatcher_prologues
+    blind_spots:
+      - "Evades proc-vs-sysfs diff by deleting sysfs kobject"
+      - "Claims evasion against some in-guest BPF anti-rootkit scanners"
+
+  - id: suterusu
+    name: Suterusu
+    class: lkm_vfs
+    source_url: "https://github.com/mncoppola/suterusu"
+    build_instructions: "make KDIR=/lib/modules/$(uname -r)/build"
+    supported_kernels: "2.6.x - 4.x (x86/x86_64/ARM)"
+    expected_techniques: [T1, T4, T5]
+    ground_truth_artifacts:
+      - "Hooked VFS file_operations on procfs/rootfs"
+      - "Hidden PIDs and files"
+    primary_detectors:
+      - cross_view.cv_proc_cgroup_procs
+      - cross_view.cv_proc_sysfs_modules
+      - out_of_band.oob_vfs_ops_integrity
+    blind_spots:
+      - "In-guest VFS pointer verification requires trusted kernel/memory view"
+
+  - id: adore_ng
+    name: Adore-NG
+    class: lkm_vfs
+    source_url: "https://github.com/yaoyumeng/adore-ng"
+    build_instructions: "make in legacy kernel VM"
+    supported_kernels: "2.6.x - 3.x"
+    expected_techniques: [T1, T4]
+    ground_truth_artifacts:
+      - "Hooked proc_root_operations and filesystem readdir/iterate"
+    primary_detectors:
+      - cross_view.cv_proc_cgroup_procs
+      - out_of_band.oob_vfs_ops_integrity
+    blind_spots:
+      - "Legacy kernel baseline only; useful for VFS-hook regression testing"
+
+  - id: pumakit
+    name: PUMAKIT
+    class: lkm_hybrid_ftrace_syscall
+    source_url: "https://www.elastic.co/security-labs/pumakit-rootkit-analysis (reference sample)"
+    build_instructions: "Controlled forensic sample / lab reproduction only"
+    supported_kernels: "4.x - 6.x (x86_64)"
+    expected_techniques: [T1, T2, T6, T9, T11, T12, T13]
+    ground_truth_artifacts:
+      - "Ftrace hooks on ~18 syscalls plus direct syscall-table hooks"
+      - "rmdir() covert control/privesc channel; Kitsune userland .so"
+      - "Unexpected kernel threads and SELinux state tampering"
+    primary_detectors:
+      - kernel_integrity.ki_ftrace_kprobes_taint
+      - persistence.pe_ld_preload
+      - behavioral.bh_kthread_lineage
+      - out_of_band.oob_syscall_table
+      - out_of_band.oob_dispatcher_prologues
+    blind_spots:
+      - "Multi-stage hybrid requires correlating ftrace, syscall table, and userland maps"
+
+  - id: triplecross
+    name: TripleCross
+    class: ebpf
+    source_url: "https://github.com/h3xduck/TripleCross"
+    build_instructions: "make all in src/ (clang + libbpf)"
+    supported_kernels: "5.x - 6.x (x86_64)"
+    expected_techniques: [T8, T9, T11, T12]
+    ground_truth_artifacts:
+      - "Attached eBPF programs on execve tracepoint and XDP/TC"
+      - "LD_PRELOAD / /etc/ld.so.preload persistence"
+      - "bpf_probe_write_user kernel log warning"
+    primary_detectors:
+      - kernel_integrity.ki_ebpf_inventory
+      - persistence.pe_ld_preload
+      - behavioral.bh_audit_iouring_dmesg
+    blind_spots:
+      - "Variants that filter sys_bpf enumeration require out-of-band memory analysis"
+
+  - id: boopkit
+    name: Boopkit
+    class: ebpf
+    source_url: "https://github.com/krisnova/boopkit"
+    build_instructions: "make in isolated dirty VM"
+    supported_kernels: "5.x - 6.x (x86_64)"
+    expected_techniques: [T8, T12]
+    ground_truth_artifacts:
+      - "eBPF programs/maps manipulating socket buffers"
+      - "bpf_probe_write_user kernel log entry"
+      - "Magic-packet TCP activation visible on external pcap"
+    primary_detectors:
+      - kernel_integrity.ki_ebpf_inventory
+      - behavioral.bh_audit_iouring_dmesg
+      - out_of_band.external_pcap
+    blind_spots:
+      - "Dormant until magic packet arrives unless eBPF inventory/log checks run"
+
+  - id: azazel
+    name: Azazel
+    class: userland_ld_preload
+    source_url: "https://github.com/chokepoint/azazel"
+    build_instructions: "make && install to /etc/ld.so.preload in isolated VM"
+    supported_kernels: "All Linux versions"
+    expected_techniques: [T9, T11]
+    ground_truth_artifacts:
+      - "/etc/ld.so.preload entry pointing to malicious shared object"
+      - "Divergence between libc readdir() and raw SYS_getdents64"
+    primary_detectors:
+      - persistence.pe_ld_preload
+      - cross_view.cv_libc_vs_syscall_dir
+    blind_spots:
+      - "Dynamic-linker binaries that only call libc are blinded; Ephedrine uses raw syscalls"
+
+  - id: jynx2
+    name: Jynx2 / Beurk
+    class: userland_ld_preload
+    source_url: "https://github.com/unix-thrust/beurk"
+    build_instructions: "make in isolated VM"
+    supported_kernels: "All Linux versions"
+    expected_techniques: [T9, T11]
+    ground_truth_artifacts:
+      - "/etc/ld.so.preload and malicious shared object mapped in /proc/<pid>/maps"
+      - "Interposed libc readdir/open/stat/accept"
+    primary_detectors:
+      - persistence.pe_ld_preload
+      - cross_view.cv_libc_vs_syscall_dir
+    blind_spots:
+      - "Patched ld.so variants require binary integrity verification"
+
+  - id: symbiote
+    name: Symbiote
+    class: userland_ld_preload_bpf
+    source_url: "BlackBerry / Intezer reference analysis"
+    build_instructions: "Reference corpus entry (do not deploy outside isolated forensics lab)"
+    supported_kernels: "All Linux versions"
+    expected_techniques: [T8, T9, T11]
+    ground_truth_artifacts:
+      - "Shared object loaded via /etc/ld.so.preload"
+      - "BPF socket filters hiding C2 packets from local packet capture"
+    primary_detectors:
+      - persistence.pe_ld_preload
+      - cross_view.cv_libc_vs_syscall_dir
+      - kernel_integrity.ki_ebpf_inventory
+    blind_spots:
+      - "Classic cBPF socket filters on pcap sockets require external wire capture"
+
+  - id: ringreaper
+    name: RingReaper / Curing
+    class: userland_io_uring
+    source_url: "https://github.com/MatheuZSecurity/RingReaper"
+    build_instructions: "Compile with liburing in isolated VM"
+    supported_kernels: "5.1+"
+    expected_techniques: [T10]
+    ground_truth_artifacts:
+      - "Process holding anon_inode:[io_uring] file descriptors"
+      - "io_uring_setup / io_uring_enter telemetry with large to_submit batches"
+    primary_detectors:
+      - behavioral.bh_audit_iouring_dmesg
+      - behavioral.ebpf_sensor
+    blind_spots:
+      - "SQPOLL rings reduce io_uring_enter calls; fd inspection and io_uring_setup audit remain required"
+
+  - id: corpus_controls
+    name: "Additional corpus controls (Bedevil, BrokePKG, Modbkit, Snapekit)"
+    class: corpus_controls
+    source_url: "Virus Bulletin 2025 Linux Rootkit Dataset"
+    build_instructions: "Per-sample VM build scripts in Phase 1 lab harness"
+    supported_kernels: "Various"
+    expected_techniques: [T9, T11]
+    ground_truth_artifacts:
+      - "Userland LD_PRELOAD, package-manager hook, and persistence artifacts"
+    primary_detectors:
+      - persistence.pe_ld_preload
+      - persistence.pe_loader_paths
+      - cross_view.cv_libc_vs_syscall_dir
+    blind_spots:
+      - "Package-manager integrity checks to be added in Phase 2 FIM module"

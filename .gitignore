@@ -1,0 +1,18 @@
+# Build outputs
+build/
+*.o
+*.ko
+*.mod
+*.mod.c
+*.order
+*.symvers
+.*.cmd
+
+# Lab build artifacts & logs
+lab/rootfs/
+lab/rootfs.ext4
+lab/kernel/
+lab/results/
+lab/testmod/Module.symvers
+lab/testmod/modules.order
+lab/testmod/.tmp_versions/
