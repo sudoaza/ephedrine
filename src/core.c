@@ -22,7 +22,7 @@ struct eph_linux_dirent64 {
     char           d_name[];
 };
 
-/* --- Built-in Phase 1 T1-T13 taxonomy (self-contained; matches data/techniques.yaml) --- */
+/* --- Built-in technique taxonomy (self-contained; matches data/techniques.yaml) --- */
 
 static const eph_technique_t g_techniques[] = {
     {"T1",  "LKM module-list self-hiding",          "kernel_concealment"},
@@ -38,6 +38,13 @@ static const eph_technique_t g_techniques[] = {
     {"T11", "Rootkit persistence mechanisms",       "persistence"},
     {"T12", "Covert control channels",              "command_and_control"},
     {"T13", "Root privilege escalation hooks",      "privilege_escalation"},
+    {"T14", "Kernel object and credential consistency", "dkom"},
+    {"T15", "Telemetry continuity and integrity", "telemetry_integrity"},
+    {"T16", "Boot integrity and security posture", "boot_integrity"},
+    {"T17", "Firmware acquisition integrity", "firmware_integrity"},
+    {"T18", "Hypervisor and host evidence", "host_integrity"},
+    {"T19", "Trusted file baseline integrity", "file_integrity"},
+    {"T20", "Executable mapping provenance", "process_memory"},
 };
 
 const eph_technique_t *eph_find_technique(const char *id) {
@@ -59,6 +66,9 @@ const char *eph_engine_name(eph_engine_t engine) {
     case EPH_ENGINE_BEHAVIORAL:       return "behavioral";
     case EPH_ENGINE_PERSISTENCE:      return "persistence";
     case EPH_ENGINE_OUT_OF_BAND:      return "out_of_band";
+    case EPH_ENGINE_PLATFORM: return "platform";
+    case EPH_ENGINE_EVIDENCE: return "evidence";
+    case EPH_ENGINE_FILE_INTEGRITY: return "file_integrity";
     default:                          return "unknown";
     }
 }
@@ -370,6 +380,8 @@ void eph_ctx_defaults(eph_ctx_t *ctx) {
     snprintf(ctx->sys_root, sizeof(ctx->sys_root), "/sys");
     snprintf(ctx->etc_root, sizeof(ctx->etc_root), "/etc");
     ctx->engine_filter = -1;
+    ctx->evidence_max_age = 300;
+    eph_fmt(ctx->filesystem_root, sizeof(ctx->filesystem_root), "/");
 }
 
 int eph_ctx_init(eph_ctx_t *ctx) {
@@ -383,6 +395,13 @@ int eph_ctx_init(eph_ctx_t *ctx) {
         eph_fmt(ctx->arch, sizeof(ctx->arch), "from memory image");
         eph_strset_init(&ctx->proc_modules);
         return eph_kallsyms_load(&ctx->kallsyms, ctx->kallsyms_path);
+    }
+
+    if (ctx->engine_filter == EPH_ENGINE_EVIDENCE || !strcmp(ctx->detector_filter, "ev_signed_receipt")) {
+        eph_fmt(ctx->kernel_release, sizeof(ctx->kernel_release), "external verifier statement");
+        eph_fmt(ctx->arch, sizeof(ctx->arch), "not asserted by collector");
+        eph_strset_init(&ctx->proc_modules);
+        return 0;
     }
 
     struct utsname uts;
@@ -437,7 +456,17 @@ static const eph_registry_fn g_registries[] = {
     eph_persistence_detectors,
     eph_behavioral_detectors,
     eph_out_of_band_detectors,
+    eph_dkom_detectors,
+    eph_platform_detectors,
+    eph_evidence_detectors,
+    eph_file_integrity_detectors,
 };
+
+static bool selected(const eph_ctx_t *ctx, const eph_detector_t *detector) {
+    if (ctx->core_profile && (detector->engine >= EPH_ENGINE_PLATFORM || !strncmp(detector->id, "dkom_", 5))) return false;
+    if (ctx->engine_filter >= 0 && ctx->engine_filter != (int)detector->engine) return false;
+    return !ctx->detector_filter[0] || !strcmp(ctx->detector_filter, detector->id);
+}
 
 int eph_validate_selection(eph_ctx_t *ctx, bool watch_mode) {
     if (ctx->memdump_path[0]) {
@@ -449,17 +478,34 @@ int eph_validate_selection(eph_ctx_t *ctx, bool watch_mode) {
         if (watch_mode || (ctx->engine_filter >= 0 && ctx->engine_filter != EPH_ENGINE_OUT_OF_BAND)) return -EINVAL;
         ctx->engine_filter = EPH_ENGINE_OUT_OF_BAND;
     }
-    if (watch_mode && (ctx->detector_filter[0] || ctx->engine_filter >= 0)) return -EINVAL;
+    if (watch_mode && (ctx->detector_filter[0] || ctx->engine_filter >= 0 || ctx->baseline_path[0] || ctx->evidence_path[0] || ctx->firmware_image_path[0] || ctx->firmware_baseline_path[0] || ctx->evidence_artifact_path[0])) return -EINVAL;
+    if ((ctx->task_inventory_path[0] || ctx->page_table_root) && !ctx->memdump_path[0]) return -EINVAL;
+    if (ctx->task_inventory_path[0] && !ctx->acquisition_id[0]) return -EINVAL;
+    if (ctx->core_profile && (ctx->task_inventory_path[0] || ctx->baseline_path[0] || ctx->evidence_path[0] || ctx->firmware_image_path[0] || ctx->firmware_baseline_path[0])) return -EINVAL;
+    if (ctx->baseline_path[0] != 0 && !ctx->baseline_digest[0]) return -EINVAL;
+    if (!ctx->baseline_path[0] && ctx->baseline_digest[0]) return -EINVAL;
+    if (ctx->baseline_digest[0]) {
+        if (strlen(ctx->baseline_digest) != 64) return -EINVAL;
+        for (size_t i = 0; i < 64; i++) if (!isxdigit((unsigned char)ctx->baseline_digest[i])) return -EINVAL;
+    }
+    if ((ctx->evidence_artifact_path[0] || ctx->evidence_signature_path[0] || ctx->evidence_key_path[0] || ctx->expected_nonce[0] || ctx->expected_device[0] || ctx->expected_policy[0]) && !ctx->evidence_path[0]) return -EINVAL;
     size_t matches = 0;
+    bool baseline_selected=false, evidence_selected=false, firmware_selected=false, tasks_selected=false;
     for (size_t r = 0; r < sizeof(g_registries) / sizeof(g_registries[0]); r++) {
         size_t n = 0;
         const eph_detector_t *d = g_registries[r](&n);
         for (size_t i = 0; i < n; i++) {
-            if (ctx->engine_filter >= 0 && ctx->engine_filter != (int)d[i].engine) continue;
-            if (ctx->detector_filter[0] && strcmp(ctx->detector_filter, d[i].id)) continue;
+            if (!selected(ctx, &d[i])) continue;
             matches++;
+            baseline_selected |= !strcmp(d[i].id, "fi_file_baseline");
+            evidence_selected |= !strcmp(d[i].id, "ev_signed_receipt");
+            firmware_selected |= !strcmp(d[i].id, "pl_firmware_integrity");
+            tasks_selected |= !strcmp(d[i].id, "dkom_task_consistency");
         }
     }
+    if ((ctx->baseline_path[0] && !baseline_selected) || (ctx->evidence_path[0] && !evidence_selected) ||
+        ((ctx->firmware_image_path[0] || ctx->firmware_baseline_path[0]) && !firmware_selected) ||
+        (ctx->task_inventory_path[0] && !tasks_selected)) return -EINVAL;
     return matches ? 0 : -EINVAL;
 }
 
@@ -518,19 +564,17 @@ void eph_run_detectors(const eph_ctx_t *ctx, eph_report_t *report) {
         for (size_t i = 0; i < count; i++) {
             const eph_detector_t *det = &dets[i];
 
-            if (ctx->engine_filter >= 0 && (int)det->engine != ctx->engine_filter) {
-                continue;
-            }
-            if (ctx->detector_filter[0] != '\0' &&
-                strcmp(ctx->detector_filter, det->id) != 0) {
-                continue;
-            }
+            if (!selected(ctx, det)) continue;
 
             eph_detector_result_t res;
             memset(&res, 0, sizeof(res));
             eph_fmt(res.detector_id, sizeof(res.detector_id), "%s", det->id);
             res.engine = det->engine;
             res.status = EPH_STATUS_OK;
+            eph_fmt(res.source, sizeof(res.source), "%s", ctx->memdump_path[0] ? ctx->memdump_path : "live_host");
+            eph_fmt(res.verification, sizeof(res.verification), "%s", ctx->memdump_path[0] ? "snapshot_observation" : "local_observation");
+            eph_fmt(res.coverage, sizeof(res.coverage), "%s", det->description);
+            res.observed_at = (uint64_t)time(NULL);
 
             size_t before = report->finding_count;
             double t0 = now_ms();
@@ -563,6 +607,9 @@ void eph_report_print_text(const eph_ctx_t *ctx, const eph_report_t *report) {
            (unsigned)ctx->euid,
            ctx->is_root ? "privileged" : "unprivileged - some checks degraded");
     printf("========================================================================\n");
+    printf("Profile %s acquisition ", ctx->core_profile ? "core" : "all");
+    eph_json_string(ctx->acquisition_id, sizeof(ctx->acquisition_id));
+    printf("\n");
 
     printf("\nDetectors (%zu run):\n", report->result_count);
     for (size_t i = 0; i < report->result_count; i++) {
@@ -577,6 +624,13 @@ void eph_report_print_text(const eph_ctx_t *ctx, const eph_report_t *report) {
             printf("  -- %s", r->status_note);
         }
         printf("\n");
+        if (ctx->verbose) {
+            printf("    source "); eph_json_string(r->source, sizeof(r->source));
+            printf(" verification "); eph_json_string(r->verification, sizeof(r->verification));
+            printf(" observed_at=%llu\n    coverage ", (unsigned long long)r->observed_at);
+            eph_json_string(r->coverage, sizeof(r->coverage));
+            printf("\n");
+        }
     }
 
     size_t sev_counts[5] = {0};
@@ -679,9 +733,14 @@ void eph_report_print_json(const eph_ctx_t *ctx, const eph_report_t *report) {
     printf("  \"euid\": %u,\n", (unsigned)ctx->euid);
     printf("  \"privileged\": %s,\n", ctx->is_root ? "true" : "false");
 
+    printf("  \"profile\": "); print_json_escaped(ctx->core_profile ? "core" : "all"); printf(",\n");
     printf("  \"complete\": %s,\n", eph_report_complete(report) ? "true" : "false");
     printf("  \"exit_code\": %d,\n", eph_report_exit_code(report));
-    printf("  \"source\": "); print_json_escaped(ctx->memdump_path[0] ? ctx->memdump_path : "live"); printf(",\n");
+    printf("  \"acquisition_id\": "); print_json_escaped(ctx->acquisition_id); printf(",\n");
+    printf("  \"metadata_scope\": "); print_json_escaped(ctx->memdump_path[0] ? "offline_acquisition" :
+        (ctx->engine_filter == EPH_ENGINE_EVIDENCE || !strcmp(ctx->detector_filter, "ev_signed_receipt")) ? "external_statement" : "analysis_host"); printf(",\n");
+    printf("  \"source\": "); print_json_escaped(ctx->memdump_path[0] ? ctx->memdump_path :
+        (ctx->engine_filter == EPH_ENGINE_EVIDENCE || !strcmp(ctx->detector_filter, "ev_signed_receipt")) ? ctx->evidence_path : ctx->evidence_path[0] ? "multiple_sources" : "live"); printf(",\n");
     printf("  \"detectors\": [\n");
     for (size_t i = 0; i < report->result_count; i++) {
         const eph_detector_result_t *r = &report->results[i];
@@ -691,6 +750,10 @@ void eph_report_print_json(const eph_ctx_t *ctx, const eph_report_t *report) {
         printf(", \"findings\": %zu, \"duration_ms\": %.2f, \"note\": ",
                r->findings_count, r->duration_ms);
         print_json_escaped(r->status_note);
+        printf(", \"source\": "); print_json_escaped(r->source);
+        printf(", \"verification\": "); print_json_escaped(r->verification);
+        printf(", \"coverage\": "); print_json_escaped(r->coverage);
+        printf(", \"observed_at\": %llu", (unsigned long long)r->observed_at);
         printf("}%s\n", (i + 1 < report->result_count) ? "," : "");
     }
     printf("  ],\n");

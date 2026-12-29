@@ -21,7 +21,7 @@ scan() {
 	local label=$1
 	shift
 	mark "SCAN $label BEGIN"
-	/opt/ephedrine/ephedrine --json --verbose "$@" > "/tmp/scan-$label.json" 2> "/tmp/scan-$label.err"
+	/opt/ephedrine/ephedrine --json --verbose --profile core "$@" > "/tmp/scan-$label.json" 2> "/tmp/scan-$label.err"
 	echo "exit=$?"
 	mark "REPORT $label BEGIN"
 	cat "/tmp/scan-$label.json"

@@ -1,0 +1,19 @@
+Platform evidence in Ephedrine
+
+The platform engine collects local security posture and optionally compares a supplied firmware acquisition artifact against an operator reference. These operations are read-only. They never flash firmware, write EFI variables, or issue device firmware commands.
+
+`pl_boot_posture` reads UEFI `SecureBoot` and `SetupMode` values from efivarfs, including the four-byte attributes prefix. It also collects available module-signature and kernel lockdown settings, IMA measurement-interface visibility, and readable TPM boot-event-log availability. Disabled defenses produce LOW posture findings. Missing hardware is reported as an unavailable scope. Malformed or unreadable exposed sources produce DEGRADED status.
+
+These observations come from the inspected kernel. They do not authenticate the firmware variables, evaluate enrolled Secure Boot keys or revocations, replay a TPM event log, verify a quote, or establish that a boot chain is uncompromised. TPM event-log bytes are read only to establish availability. An external verifier would need an enrolled device identity, a fresh challenge, quote verification, replay, and a measurement policy to support an attestation result.
+
+`pl_firmware_integrity` inventories DMI fields and NVMe revisions where sysfs exposes them. Version strings are inventory and can be stale or untrusted. No generic installed-image verification is inferred from those strings. NIC, GPU, BMC, and other device firmware acquisition is outside this collector's supported scope.
+
+For an explicit artifact comparison, supply `--firmware-image <path>` and `--firmware-baseline <path>`. An optional `--acquisition-id <label>` records the operator's acquisition identity. The baseline file contains exactly one 64-character hexadecimal SHA-256 digest, with optional surrounding whitespace. It contains no filename or additional fields. Both inputs are required. The acquisition artifact must satisfy the scanner's regular-file hashing restrictions. Missing, unreadable, malformed, or incompatible inputs produce DEGRADED status. An unconfigured artifact comparison produces SKIPPED status while retaining any inventory observations.
+
+A match establishes that the supplied artifact has the supplied digest. Reference authenticity, correct board/model selection, trustworthy acquisition, and binding to installed firmware remain the operator's responsibility. A mismatch produces a HIGH finding titled as an artifact mismatch. Authorized updates, a wrong reference, or a changed acquisition can explain a mismatch. It is not automatically a finding of installed firmware compromise. The acquisition identifier records an operator label and is not an authentication mechanism.
+
+`pl_virtualization_context` records a visible hypervisor interface, a CPU-information hypervisor token, and available DMI context. Legitimate virtual machines commonly expose these observations. The detector emits no malware finding based on their presence or absence. This collector performs no independent provider or host attestation, so its integrity scope remains SKIPPED. Authenticated external verifier results are reported by the separate evidence engine. Errors collecting exposed context produce DEGRADED status. Local timing tricks and CPUID inference are not used to declare a malicious hypervisor.
+
+Every result identifies its source, verification scope, observed time, and coverage limits. A collection timestamp is a local observation time and does not provide attestation freshness. A report that completed a posture collection still makes only the stated posture claim.
+
+Regression coverage uses fixture paths under configurable proc/sys roots. It covers valid and malformed EFI values, disabled defenses, readable and unavailable TPM logs, firmware digest matches and mismatches, missing inputs, inventory-only results, and legitimate virtualization hints. No test accesses hardware or writes host platform settings.

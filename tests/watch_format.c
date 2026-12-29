@@ -12,5 +12,6 @@ int main(void) {
     memset(event.comm, 0, sizeof(event.comm));
     memcpy(event.comm, "\xff\xc3\xa9", 3);
     handle_bpf_event(&ctx, &event);
+    emit_watch_heartbeat(&ctx, 1000000000ULL, 5, 10);
     return 0;
 }
