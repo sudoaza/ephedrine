@@ -46,7 +46,7 @@ Exit code `0` means the selected checks completed without HIGH or CRITICAL findi
 
 Offline dumps require their saved kallsyms file and automatically select the memory and DKOM detectors. `--profile core` selects the original three memory checks. They never scan the analysis host's modules, processes, or persistence paths. Saved kallsyms without a dump also limits selection to memory detectors. Report metadata identifies offline acquisition rather than the analysis host's kernel. Supply symbols, raw BTF, and vmlinux from the same kernel and acquisition.
 
-VFS checks resolve actual BTF variable types and read only direct function-pointer members within those objects. Live scans use `/sys/kernel/btf/vmlinux` by default. Offline scans require `--btf` for these checks. Missing variable types or unavailable callback reads produce DEGRADED status. Guessed object layouts are never used. The memory integrity checks currently support little-endian x86-64. LiME kernel-text translation can use a resolvable text mapping. `--page-table-root` additionally enables bounded x86-64 four-level physical page-table translation, including 4 KiB, 2 MiB, and 1 GiB mappings. Five-level paging and encrypted guest memory are unsupported. See [offline object checks](docs/dkom.md) for supported BTF layouts and inventory scope.
+VFS checks use the BTF variable type when present. Kernels commonly emit BTF variables only for per-CPU data, so otherwise the table's declared kernel structure (`file_operations`, `inode_operations`, or `seq_operations`) is looked up in BTF. Only direct function-pointer members within those objects are read. Tables owned by a loadable module are reported as incomplete coverage. Live scans use `/sys/kernel/btf/vmlinux` by default. Offline scans require `--btf` for these checks. Missing types or unavailable callback reads produce DEGRADED status. Guessed object layouts are never used. The memory integrity checks currently support little-endian x86-64. LiME kernel-text translation can use a resolvable text mapping. `--page-table-root` additionally enables bounded x86-64 four-level physical page-table translation, including 4 KiB, 2 MiB, and 1 GiB mappings. Five-level paging and encrypted guest memory are unsupported. See [offline object checks](docs/dkom.md) for supported BTF layouts and inventory scope.
 
 An optional vmlinux byte comparison reports completion counts and preserves differences as MEDIUM review findings. Kernel alternatives, ftrace, and livepatches legitimately modify runtime text. Verify build identity and authorized patch state before attributing a difference to malware. Live `/proc/kcore` is supplied by the kernel being examined. Acquisition provenance determines the trust boundary.
 
@@ -63,7 +63,7 @@ The lab under `lab/` boots a disposable KVM guest with benign fixtures for selec
 - `qemu-system-x86_64` with `/dev/kvm`, `mkfs.ext4` (`e2fsprogs`)
 - Kernel headers matching the guest kernel (`LAB_KVER`) and a matching `vmlinuz` at `LAB_KERNEL`
 - Python 3 on the host for `lab/validate.py`, with no guest Python requirement
-- Guest kallsyms addresses, `/proc/kcore`, tracing/debugfs, and kernel BTF variable types readable for the asserted checks
+- Guest kallsyms addresses, `/proc/kcore`, tracing/debugfs, and kernel BTF readable for the asserted checks
 
 ### Running the lab
 

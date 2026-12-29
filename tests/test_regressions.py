@@ -21,10 +21,10 @@ def command(args, **kwargs):
     return subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=60, **kwargs)
 
 
-def btf(variable='proc_pid_operations'):
+def btf(variable='proc_pid_operations', structure='ops', header_size=24):
     strings = b'\0'
     names = {}
-    for name in ['flags', 'callback', 'owner', 'ops', variable, 'int']:
+    for name in ['flags', 'callback', 'owner', structure, variable, 'int']:
         names[name] = len(strings)
         strings += name.encode() + b'\0'
 
@@ -35,12 +35,13 @@ def btf(variable='proc_pid_operations'):
     types += t('', 2, 1)  # 2, callback pointer
     types += t('int', 1, 4) + struct.pack('<I', 32)  # 3
     types += t('', 2, 0)  # 4, data pointer
-    types += t('ops', 4, 24, 3)  # 5, structure
+    types += t(structure, 4, 24, 3)  # 5, structure
     types += struct.pack('<III', names['flags'], 3, 0)
     types += struct.pack('<III', names['callback'], 2, 64)
     types += struct.pack('<III', names['owner'], 4, 128)
     types += t(variable, 14, 5) + struct.pack('<I', 1)  # 6, actual variable type
-    return struct.pack('<HBBIIIII', 0xeb9f, 1, 0, 24, 0, len(types), len(types), len(strings)) + types + strings
+    header = struct.pack('<HBBIIIII', 0xeb9f, 1, 0, header_size, 0, len(types), len(types), len(strings))
+    return header.ljust(header_size, b'\0') + types + strings
 
 
 class Regressions(unittest.TestCase):
@@ -212,6 +213,37 @@ class Regressions(unittest.TestCase):
         self.assertEqual(run.returncode, 2)
         self.assertEqual(report['findings'][0]['severity'], 'CRITICAL')
         self.assertIn('+0x8', report['findings'][0]['artifact'])
+
+    def test_btf_header_sizes_are_accepted(self):
+        path = self.typed_ops()
+        for size in (24, 32):
+            path.write_bytes(btf(header_size=size))
+            run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+            self.assertEqual(run.returncode, 0, size)
+            self.assertIn('callbacks=1', report['detectors'][0]['note'])
+
+    def test_typed_ops_without_btf_variable_use_declared_structure(self):
+        for pointer, code in ((BASE + 0x100, 0), (BASE + 0x900000, 2)):
+            path = self.typed_ops(pointer)
+            path.write_bytes(btf('unrelated_percpu', 'file_operations'))
+            run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+            self.assertEqual(run.returncode, code)
+            self.assertIn('callbacks=1', report['detectors'][0]['note'])
+
+    def test_unknown_variable_and_structure_is_incomplete(self):
+        path = self.typed_ops()
+        path.write_bytes(btf('unrelated_percpu', 'unrelated_ops'))
+        run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(report['findings'], [])
+
+    def test_module_owned_ops_table_is_incomplete_not_hooked(self):
+        path = self.typed_ops(BASE + 0x900000)
+        self.symbols.write_text(self.symbols.read_text().replace(
+            'proc_pid_operations', 'proc_pid_operations\t[fixture]'))
+        run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(report['findings'], [])
 
     def test_missing_type_metadata_is_incomplete(self):
         self.typed_ops()

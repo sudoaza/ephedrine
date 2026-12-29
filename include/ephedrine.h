@@ -127,8 +127,9 @@ int  eph_vmlinux_read_sym(const char *vmlinux_path,
                           size_t max_len,
                           size_t *out_len);
 
-/* Typed callback offsets resolved from a BTF variable's actual structure. */
-int eph_btf_callbacks(const char *path, const char *variable,
+/* Typed callback offsets from a BTF variable's type, or from the named kernel
+ * structure when BTF has no entry for that variable. */
+int eph_btf_callbacks(const char *path, const char *variable, const char *structure,
                       size_t *object_size, size_t *offsets, size_t capacity,
                       size_t *count);
 

@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <linux/btf.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -85,11 +86,14 @@ int eph_btf_open(eph_btf_t **out, const char *path) {
     size_t size = 0;
     int rc = eph_raw_read_file(path, &raw, &size);
     if (rc < 0) return rc;
-    struct btf_header h;
-    if (size < sizeof(h)) { free(raw); return -EINVAL; }
-    memcpy(&h, raw, sizeof(h));
+    /* Newer UAPI headers append layout fields to struct btf_header. Only the original
+     * fields are required, so acceptance must not depend on the build host's headers. */
+    enum { BTF_BASE_HEADER = offsetof(struct btf_header, str_len) + sizeof(uint32_t) };
+    struct btf_header h = {0};
+    if (size < BTF_BASE_HEADER) { free(raw); return -EINVAL; }
+    memcpy(&h, raw, BTF_BASE_HEADER);
     if (h.magic != BTF_MAGIC || h.version != BTF_VERSION || h.flags ||
-        h.hdr_len < sizeof(h) || h.hdr_len > size || (h.hdr_len & 3) || (h.type_off & 3) ||
+        h.hdr_len < BTF_BASE_HEADER || h.hdr_len > size || (h.hdr_len & 3) || (h.type_off & 3) ||
         h.type_off > size - h.hdr_len || h.type_len > size - h.hdr_len - h.type_off ||
         h.str_off > size - h.hdr_len || h.str_len > size - h.hdr_len - h.str_off) {
         free(raw);
@@ -214,7 +218,7 @@ int eph_btf_member(const eph_btf_t *btf, const char *structure,
     return -EINVAL;
 }
 
-int eph_btf_callbacks(const char *path, const char *variable,
+int eph_btf_callbacks(const char *path, const char *variable, const char *structure,
                       size_t *object_size, size_t *offsets, size_t capacity,
                       size_t *count) {
     *object_size = 0;
@@ -232,6 +236,8 @@ int eph_btf_callbacks(const char *path, const char *variable,
         object = btf_resolve(&view, t->type);
         if (!object) { rc = -EINVAL; goto done; }
     }
+    /* Kernels commonly emit BTF variables only for per-CPU data. */
+    if (!object) object = named_structure(btf, structure);
     if (!object || BTF_INFO_KIND(object->info) != BTF_KIND_STRUCT) { rc = -ENOENT; goto done; }
     *object_size = object->size;
     const struct btf_member *members = (const struct btf_member *)(object + 1);

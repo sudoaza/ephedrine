@@ -376,10 +376,18 @@ static int run_oob_dispatcher_prologues(const eph_ctx_t *ctx,
 /*
  * Detector 3: VFS file_operations & /proc/net seq_operations pointer integrity (T4)
  */
-static const char *const g_ops_tables[] = {
-    "proc_root_operations", "proc_root_inode_operations",
-    "proc_tgid_base_operations", "proc_pid_operations",
-    "tcp4_seq_ops", "tcp6_seq_ops", "udp4_seq_ops", NULL
+static const struct {
+    const char *symbol;
+    const char *structure; /* declared kernel type, used when BTF omits the variable */
+} g_ops_tables[] = {
+    { "proc_root_operations", "file_operations" },
+    { "proc_root_inode_operations", "inode_operations" },
+    { "proc_tgid_base_operations", "file_operations" },
+    { "proc_pid_operations", "file_operations" },
+    { "tcp4_seq_ops", "seq_operations" },
+    { "tcp6_seq_ops", "seq_operations" },
+    { "udp_seq_ops", "seq_operations" },
+    { "udp6_seq_ops", "seq_operations" },
 };
 
 static int run_oob_vfs_ops_integrity(const eph_ctx_t *ctx,
@@ -391,17 +399,21 @@ static int run_oob_vfs_ops_integrity(const eph_ctx_t *ctx,
     eph_fmt(default_btf, sizeof(default_btf), "%s/kernel/btf/vmlinux", ctx->sys_root);
     const char *btf = ctx->btf_path[0] ? ctx->btf_path : default_btf;
     size_t resolved = 0, checked = 0, failed = 0, tables = 0;
-    for (size_t t = 0; g_ops_tables[t]; t++) {
-        uint64_t address = 0;
-        if (!eph_kallsyms_find(&ctx->kallsyms, g_ops_tables[t], &address)) continue;
+    for (size_t t = 0; t < sizeof(g_ops_tables) / sizeof(g_ops_tables[0]); t++) {
+        const char *symbol = g_ops_tables[t].symbol;
+        uint64_t address = 0, symbol_offset = 0;
+        if (!eph_kallsyms_find(&ctx->kallsyms, symbol, &address)) continue;
         resolved++;
+        /* Module-owned tables (e.g. ipv6=m) legitimately point outside core text. */
+        const eph_ksym_t *owner = eph_kallsyms_resolve(&ctx->kallsyms, address, &symbol_offset);
+        if (owner && owner->module) { failed++; continue; }
         size_t offsets[128], object_size = 0, count = 0;
         if ((ctx->memdump_path[0] && !ctx->btf_path[0]) ||
-            eph_btf_callbacks(btf, g_ops_tables[t], &object_size, offsets, 128, &count) < 0) {
+            eph_btf_callbacks(btf, symbol, g_ops_tables[t].structure, &object_size, offsets, 128, &count) < 0) {
             failed++;
             continue;
         }
-        /* BTF supplies the variable type and only its actual callback fields.
+        /* BTF supplies the object layout and only its actual callback fields.
          * Never interpret padding, flags, owner/data pointers, or adjacent objects. */
         size_t available = eph_kallsyms_func_size(&ctx->kallsyms, address, object_size);
         if (available < object_size) { failed++; continue; }
@@ -417,7 +429,7 @@ static int run_oob_vfs_ops_integrity(const eph_ctx_t *ctx,
             if (!pointer || in_core_text(&ctx->kallsyms, pointer)) continue;
             char artifact[512];
             eph_fmt(artifact, sizeof(artifact), "%s+0x%zx -> 0x%llx",
-                    g_ops_tables[t], offsets[i], (unsigned long long)pointer);
+                    symbol, offsets[i], (unsigned long long)pointer);
             eph_report_add_finding(report, "oob_vfs_ops_integrity", EPH_ENGINE_OUT_OF_BAND,
                 "T4", EPH_SEV_CRITICAL, "Kernel operations callback outside core text", artifact,
                 "Typed callback read from kernel memory using matching BTF. Verify callback ownership and acquisition provenance.");
@@ -425,7 +437,7 @@ static int run_oob_vfs_ops_integrity(const eph_ctx_t *ctx,
     }
     if (!tables || !checked || failed) res->status = EPH_STATUS_DEGRADED;
     eph_fmt(res->status_note, sizeof(res->status_note),
-            "resolved=%zu tables=%zu callbacks=%zu failed=%zu (matching BTF variable types required)",
+            "resolved=%zu tables=%zu callbacks=%zu failed=%zu (core-kernel tables with matching BTF types required)",
             resolved, tables, checked, failed);
     eph_kmem_close(&km);
     return 0;
