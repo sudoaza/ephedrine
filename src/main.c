@@ -1,6 +1,8 @@
 #include "ephedrine.h"
 
 #include <getopt.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +21,7 @@ static void print_usage(const char *prog) {
            "                           instead of live /proc/kcore (no Volatility required)\n"
            "      --kallsyms <path>    Use saved kallsyms file (for offline --memdump analysis)\n"
            "      --vmlinux <path>     Compare live/dump kernel text against unstripped vmlinux ELF\n"
+           "      --btf <path>         Matching raw BTF for kernel operations layouts\n"
            "      --bpf-obj <path>     Override embedded eBPF sensor object path\n"
            "      --watch <seconds>    Attach embedded eBPF behavioral sensor and monitor events\n"
            "                           (requires CAP_BPF/CAP_SYS_ADMIN; 0 = until Ctrl-C)\n"
@@ -26,9 +29,10 @@ static void print_usage(const char *prog) {
            "      --list-techniques    List built-in T1-T13 technique taxonomy and exit\n"
            "  -h, --help               Show this help\n\n"
            "Exit codes:\n"
-           "  0  No HIGH or CRITICAL findings\n"
-           "  1  CLI or runtime error\n"
-           "  2  One or more HIGH or CRITICAL findings detected\n",
+           "  0  Completed scan without HIGH or CRITICAL findings\n"
+           "  1  CLI error or incomplete scan\n"
+           "  2  Completed scan with HIGH or CRITICAL findings\n"
+           "  3  HIGH or CRITICAL findings and incomplete scan\n",
            prog, EPHEDRINE_VERSION);
 }
 
@@ -49,6 +53,7 @@ int main(int argc, char **argv) {
         {"memdump",         required_argument, NULL, 1002},
         {"kallsyms",        required_argument, NULL, 1003},
         {"vmlinux",         required_argument, NULL, 1004},
+        {"btf",             required_argument, NULL, 1009},
         {"bpf-obj",         required_argument, NULL, 1005},
         {"watch",           required_argument, NULL, 1006},
         {"list-detectors",  no_argument,       NULL, 1007},
@@ -70,6 +75,7 @@ int main(int argc, char **argv) {
             break;
         }
         case 'd':
+            if (strlen(optarg) >= sizeof(ctx.detector_filter)) return 1;
             eph_fmt(ctx.detector_filter, sizeof(ctx.detector_filter), "%s", optarg);
             break;
         case 'j':
@@ -82,20 +88,36 @@ int main(int argc, char **argv) {
             ctx.debug = true;
             break;
         case 1002:
+            if (strlen(optarg) >= sizeof(ctx.memdump_path)) return 1;
             eph_fmt(ctx.memdump_path, sizeof(ctx.memdump_path), "%s", optarg);
             break;
         case 1003:
+            if (strlen(optarg) >= sizeof(ctx.kallsyms_path)) return 1;
             eph_fmt(ctx.kallsyms_path, sizeof(ctx.kallsyms_path), "%s", optarg);
             break;
         case 1004:
+            if (strlen(optarg) >= sizeof(ctx.vmlinux_path)) return 1;
             eph_fmt(ctx.vmlinux_path, sizeof(ctx.vmlinux_path), "%s", optarg);
             break;
         case 1005:
+            if (strlen(optarg) >= sizeof(ctx.bpf_obj_path)) return 1;
             eph_fmt(ctx.bpf_obj_path, sizeof(ctx.bpf_obj_path), "%s", optarg);
             break;
-        case 1006:
+        case 1006: {
+            char *end = NULL;
+            errno = 0;
+            long seconds = strtol(optarg, &end, 10);
+            if (errno || end == optarg || *end || seconds < 0 || seconds > INT_MAX) {
+                fprintf(stderr, "Invalid watch duration.\n");
+                return 1;
+            }
             watch_mode = true;
-            ctx.watch_seconds = atoi(optarg);
+            ctx.watch_seconds = (int)seconds;
+            break;
+        }
+        case 1009:
+            if (strlen(optarg) >= sizeof(ctx.btf_path)) return 1;
+            eph_fmt(ctx.btf_path, sizeof(ctx.btf_path), "%s", optarg);
             break;
         case 1007:
             list_detectors = true;
@@ -122,7 +144,12 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (optind != argc || eph_validate_selection(&ctx, watch_mode) < 0) {
+        fprintf(stderr, "Invalid detector selection or incompatible input options. Offline dumps require --kallsyms and memory detectors.\n");
+        return 1;
+    }
     if (eph_ctx_init(&ctx) < 0) {
+        eph_ctx_free(&ctx);
         fprintf(stderr, "Failed to initialize Ephedrine context.\n");
         return 1;
     }
@@ -143,15 +170,9 @@ int main(int argc, char **argv) {
         eph_report_print_text(&ctx, &report);
     }
 
-    bool has_alert = false;
-    for (size_t i = 0; i < report.finding_count; i++) {
-        if (report.findings[i].severity >= EPH_SEV_HIGH) {
-            has_alert = true;
-            break;
-        }
-    }
+    int exit_code = eph_report_exit_code(&report);
 
     eph_report_free(&report);
     eph_ctx_free(&ctx);
-    return has_alert ? 2 : 0;
+    return exit_code;
 }

@@ -63,6 +63,7 @@ static int run_kallsyms_modules(const eph_ctx_t *ctx,
         return 0;
     }
 
+    if (!ctx->proc_modules_loaded) res->status = EPH_STATUS_DEGRADED;
     eph_strset_t hidden_mods;
     eph_strset_init(&hidden_mods);
     size_t pattern_hits = 0;
@@ -358,6 +359,7 @@ static int run_ebpf_inventory(const eph_ctx_t *ctx,
     uint32_t id = 0;
     size_t prog_count = 0;
     size_t map_count = 0;
+    size_t unreadable = 0;
 
     for (;;) {
         union bpf_attr attr;
@@ -383,7 +385,7 @@ static int run_ebpf_inventory(const eph_ctx_t *ctx,
         memset(&attr, 0, sizeof(attr));
         attr.prog_id = id;
         int fd = raw_bpf(BPF_PROG_GET_FD_BY_ID, &attr, sizeof(attr));
-        if (fd < 0) continue;
+        if (fd < 0) { unreadable++; continue; }
 
         struct bpf_prog_info info;
         memset(&info, 0, sizeof(info));
@@ -419,7 +421,7 @@ static int run_ebpf_inventory(const eph_ctx_t *ctx,
                     artifact,
                     detail);
             }
-        }
+        } else { unreadable++; }
         close(fd);
     }
 
@@ -428,14 +430,18 @@ static int run_ebpf_inventory(const eph_ctx_t *ctx,
         union bpf_attr attr;
         memset(&attr, 0, sizeof(attr));
         attr.start_id = id;
-        if (raw_bpf(BPF_MAP_GET_NEXT_ID, &attr, sizeof(attr)) < 0) break;
+        if (raw_bpf(BPF_MAP_GET_NEXT_ID, &attr, sizeof(attr)) < 0) {
+            if (errno != ENOENT) unreadable++;
+            break;
+        }
         id = attr.next_id;
         map_count++;
     }
 
+    if (unreadable) res->status = EPH_STATUS_DEGRADED;
     eph_fmt(res->status_note, sizeof(res->status_note),
-            "enumerated %zu eBPF programs and %zu maps via raw SYS_bpf",
-            prog_count, map_count);
+            "enumerated %zu eBPF programs and %zu maps via raw SYS_bpf (%zu reads failed)",
+            prog_count, map_count, unreadable);
     return 0;
 }
 

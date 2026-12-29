@@ -16,3 +16,6 @@ lab/results/
 lab/testmod/Module.symvers
 lab/testmod/modules.order
 lab/testmod/.tmp_versions/
+
+# Python validation caches
+__pycache__/

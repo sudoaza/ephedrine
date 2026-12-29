@@ -82,29 +82,31 @@ static int run_proc_sysfs_modules(const eph_ctx_t *ctx,
 /*
  * Detector 2: /proc numeric PIDs vs cgroup.procs cross-view (T1, T2, T4)
  */
-static void collect_cgroup_pids(const char *dir, int depth, eph_strset_t *out_pids) {
-    if (depth > 16) return;
+static bool collect_cgroup_pids(const char *dir, int depth, eph_strset_t *out_pids) {
+    if (depth > 16) return false;
+    bool complete = true;
 
     char procs_path[640];
     snprintf(procs_path, sizeof(procs_path), "%s/cgroup.procs", dir);
     char *buf = NULL;
-    if (eph_raw_read_file(procs_path, &buf, NULL) == 0 && buf) {
+    int read_rc = eph_raw_read_file(procs_path, &buf, NULL);
+    if (read_rc == 0 && buf) {
         char *saveptr = NULL;
         for (char *line = strtok_r(buf, "\n", &saveptr);
              line != NULL;
              line = strtok_r(NULL, "\n", &saveptr)) {
-            if (eph_is_numeric(line)) {
-                eph_strset_add(out_pids, line);
+            if (eph_is_numeric(line) && strtol(line, NULL, 10) > 0) {
+                if (eph_strset_add(out_pids, line) < 0) complete = false;
             }
         }
         free(buf);
-    }
+    } else if (read_rc != -ENOENT) { complete = false; }
 
     eph_strset_t entries;
     eph_strset_init(&entries);
     if (eph_raw_list_dir(dir, &entries) < 0) {
         eph_strset_free(&entries);
-        return;
+        return false;
     }
 
     for (size_t i = 0; i < entries.count; i++) {
@@ -114,10 +116,11 @@ static void collect_cgroup_pids(const char *dir, int depth, eph_strset_t *out_pi
 
         struct stat st;
         if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
-            collect_cgroup_pids(child, depth + 1, out_pids);
+            if (!collect_cgroup_pids(child, depth + 1, out_pids)) complete = false;
         }
     }
     eph_strset_free(&entries);
+    return complete;
 }
 
 static int run_proc_cgroup_procs(const eph_ctx_t *ctx,
@@ -144,7 +147,8 @@ static int run_proc_cgroup_procs(const eph_ctx_t *ctx,
         return rc;
     }
 
-    collect_cgroup_pids(cg_root, 0, &cg_pids);
+    bool complete = collect_cgroup_pids(cg_root, 0, &cg_pids);
+    if (!complete || !cg_pids.count) res->status = EPH_STATUS_DEGRADED;
     eph_strset_sort(&cg_pids);
 
     for (size_t i = 0; i < cg_pids.count; i++) {
@@ -205,12 +209,13 @@ static int run_proc_cgroup_procs(const eph_ctx_t *ctx,
                     detail);
                 free(comm_buf);
             }
-        }
+        } else { res->status = EPH_STATUS_DEGRADED; }
         eph_strset_free(&proc_recheck);
     }
 
     eph_fmt(res->status_note, sizeof(res->status_note),
-            "checked %zu cgroup PIDs against %s listing", cg_pids.count, ctx->proc_root);
+            "checked %zu cgroup PIDs against %s listing (traversal %s)", cg_pids.count, ctx->proc_root,
+            complete ? "completed" : "incomplete");
 
     eph_strset_free(&candidates);
     eph_strset_free(&cg_pids);
@@ -297,16 +302,27 @@ static int compare_dir_libc_vs_raw(const char *path,
 static int run_libc_vs_syscall_dir(const eph_ctx_t *ctx,
                                    eph_report_t *report,
                                    eph_detector_result_t *res) {
+#ifdef EPH_STATIC_BUILD
+    (void)ctx;
+    (void)report;
+    /* Keep the comparison implementation linked and checked in both builds. */
+    (void)compare_dir_libc_vs_raw;
+    res->status = EPH_STATUS_SKIPPED;
+    eph_fmt(res->status_note, sizeof(res->status_note),
+            "not applicable to static executable; preload artifacts are checked by pe_ld_preload");
+    return 0;
+#else
     int rc1 = compare_dir_libc_vs_raw(ctx->etc_root, false, report);
     int rc2 = compare_dir_libc_vs_raw(ctx->proc_root, true, report);
-    if (rc1 < 0 && rc2 < 0) {
+    if (rc1 < 0 || rc2 < 0) {
         res->status = EPH_STATUS_ERROR;
-        return rc1;
+        return rc1 < 0 ? rc1 : rc2;
     }
     eph_fmt(res->status_note, sizeof(res->status_note),
             "compared libc readdir() vs raw SYS_getdents64 on %s and %s",
             ctx->etc_root, ctx->proc_root);
     return 0;
+#endif
 }
 
 static const eph_detector_t g_cross_view_detectors[] = {
