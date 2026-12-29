@@ -2,6 +2,7 @@
 
 #include <getopt.h>
 #include <errno.h>
+#include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +13,7 @@ static void print_usage(const char *prog) {
            "Ephedrine (%s) — self-contained Linux rootkit detection binary\n\n"
            "Options:\n"
            "  -e, --engine <name>      Run only one engine (cross_view, kernel_integrity,\n"
-           "                           persistence, behavioral, out_of_band)\n"
+           "                           persistence, behavioral, out_of_band, platform, evidence, file_integrity)\n"
            "  -d, --detector <id>      Run only one detector by ID\n"
            "  -j, --json               Emit report as JSON\n"
            "  -v, --verbose            Include informational posture findings\n"
@@ -25,8 +26,25 @@ static void print_usage(const char *prog) {
            "      --bpf-obj <path>     Override embedded eBPF sensor object path\n"
            "      --watch <seconds>    Attach embedded eBPF behavioral sensor and monitor events\n"
            "                           (requires CAP_BPF/CAP_SYS_ADMIN; 0 = until Ctrl-C)\n"
+           "      --profile <all|core>    All detectors or original 13 core checks\n"
+           "      --task-inventory <path>  Snapshot-bound process leader inventory\n"
+           "      --page-table-root <hex> Physical x86-64 4-level page-table root\n"
+           "      --acquisition-id <id>   Snapshot/inventory acquisition identity\n"
+           "      --baseline <path>       File SHA-256 manifest\n"
+           "      --baseline-digest <hex> Pinned SHA-256 of exact manifest bytes\n"
+           "      --filesystem-root <dir> Relocate manifest paths under this root\n"
+           "      --firmware-image <path> Read-only firmware acquisition artifact\n"
+           "      --firmware-baseline <path> Operator-reference artifact digest\n"
+           "      --evidence <path>       Signed external verifier receipt\n"
+           "      --evidence-artifact <path> Bind receipt to these acquisition bytes\n"
+           "      --evidence-signature <path> Detached receipt signature\n"
+           "      --evidence-key <path>   Pinned verifier public key\n"
+           "      --expected-nonce <value> Fresh verifier challenge\n"
+           "      --expected-device <id>  Enrolled device identity\n"
+           "      --expected-policy <id>  Approved verifier policy identity\n"
+           "      --evidence-max-age <sec> Maximum evidence age (default 300)\n"
            "      --list-detectors     List registered detectors and exit\n"
-           "      --list-techniques    List built-in T1-T13 technique taxonomy and exit\n"
+           "      --list-techniques    List built-in technique taxonomy and exit\n"
            "  -h, --help               Show this help\n\n"
            "Exit codes:\n"
            "  0  Completed scan without HIGH or CRITICAL findings\n"
@@ -58,6 +76,23 @@ int main(int argc, char **argv) {
         {"watch",           required_argument, NULL, 1006},
         {"list-detectors",  no_argument,       NULL, 1007},
         {"list-techniques", no_argument,       NULL, 1008},
+        {"task-inventory", required_argument, NULL, 1100},
+        {"acquisition-id", required_argument, NULL, 1101},
+        {"baseline", required_argument, NULL, 1102},
+        {"baseline-digest", required_argument, NULL, 1103},
+        {"filesystem-root", required_argument, NULL, 1104},
+        {"firmware-image", required_argument, NULL, 1105},
+        {"firmware-baseline", required_argument, NULL, 1106},
+        {"evidence", required_argument, NULL, 1107},
+        {"evidence-signature", required_argument, NULL, 1108},
+        {"evidence-key", required_argument, NULL, 1109},
+        {"expected-nonce", required_argument, NULL, 1110},
+        {"expected-device", required_argument, NULL, 1111},
+        {"expected-policy", required_argument, NULL, 1112},
+        {"evidence-artifact", required_argument, NULL, 1203},
+        {"profile", required_argument, NULL, 1202},
+        {"page-table-root", required_argument, NULL, 1200},
+        {"evidence-max-age", required_argument, NULL, 1201},
         {"help",            no_argument,       NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
@@ -75,7 +110,7 @@ int main(int argc, char **argv) {
             break;
         }
         case 'd':
-            if (strlen(optarg) >= sizeof(ctx.detector_filter)) return 1;
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.detector_filter)) return 1;
             eph_fmt(ctx.detector_filter, sizeof(ctx.detector_filter), "%s", optarg);
             break;
         case 'j':
@@ -88,19 +123,19 @@ int main(int argc, char **argv) {
             ctx.debug = true;
             break;
         case 1002:
-            if (strlen(optarg) >= sizeof(ctx.memdump_path)) return 1;
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.memdump_path)) return 1;
             eph_fmt(ctx.memdump_path, sizeof(ctx.memdump_path), "%s", optarg);
             break;
         case 1003:
-            if (strlen(optarg) >= sizeof(ctx.kallsyms_path)) return 1;
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.kallsyms_path)) return 1;
             eph_fmt(ctx.kallsyms_path, sizeof(ctx.kallsyms_path), "%s", optarg);
             break;
         case 1004:
-            if (strlen(optarg) >= sizeof(ctx.vmlinux_path)) return 1;
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.vmlinux_path)) return 1;
             eph_fmt(ctx.vmlinux_path, sizeof(ctx.vmlinux_path), "%s", optarg);
             break;
         case 1005:
-            if (strlen(optarg) >= sizeof(ctx.bpf_obj_path)) return 1;
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.bpf_obj_path)) return 1;
             eph_fmt(ctx.bpf_obj_path, sizeof(ctx.bpf_obj_path), "%s", optarg);
             break;
         case 1006: {
@@ -116,9 +151,84 @@ int main(int argc, char **argv) {
             break;
         }
         case 1009:
-            if (strlen(optarg) >= sizeof(ctx.btf_path)) return 1;
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.btf_path)) return 1;
             eph_fmt(ctx.btf_path, sizeof(ctx.btf_path), "%s", optarg);
             break;
+        case 1100:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.task_inventory_path)) return 1;
+            eph_fmt(ctx.task_inventory_path, sizeof(ctx.task_inventory_path), "%s", optarg);
+            break;
+        case 1101:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.acquisition_id)) return 1;
+            eph_fmt(ctx.acquisition_id, sizeof(ctx.acquisition_id), "%s", optarg);
+            break;
+        case 1102:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.baseline_path)) return 1;
+            eph_fmt(ctx.baseline_path, sizeof(ctx.baseline_path), "%s", optarg);
+            break;
+        case 1103:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.baseline_digest)) return 1;
+            eph_fmt(ctx.baseline_digest, sizeof(ctx.baseline_digest), "%s", optarg);
+            break;
+        case 1104:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.filesystem_root)) return 1;
+            eph_fmt(ctx.filesystem_root, sizeof(ctx.filesystem_root), "%s", optarg);
+            break;
+        case 1105:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.firmware_image_path)) return 1;
+            eph_fmt(ctx.firmware_image_path, sizeof(ctx.firmware_image_path), "%s", optarg);
+            break;
+        case 1106:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.firmware_baseline_path)) return 1;
+            eph_fmt(ctx.firmware_baseline_path, sizeof(ctx.firmware_baseline_path), "%s", optarg);
+            break;
+        case 1107:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.evidence_path)) return 1;
+            eph_fmt(ctx.evidence_path, sizeof(ctx.evidence_path), "%s", optarg);
+            break;
+        case 1108:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.evidence_signature_path)) return 1;
+            eph_fmt(ctx.evidence_signature_path, sizeof(ctx.evidence_signature_path), "%s", optarg);
+            break;
+        case 1109:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.evidence_key_path)) return 1;
+            eph_fmt(ctx.evidence_key_path, sizeof(ctx.evidence_key_path), "%s", optarg);
+            break;
+        case 1110:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.expected_nonce)) return 1;
+            eph_fmt(ctx.expected_nonce, sizeof(ctx.expected_nonce), "%s", optarg);
+            break;
+        case 1111:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.expected_device)) return 1;
+            eph_fmt(ctx.expected_device, sizeof(ctx.expected_device), "%s", optarg);
+            break;
+        case 1112:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.expected_policy)) return 1;
+            eph_fmt(ctx.expected_policy, sizeof(ctx.expected_policy), "%s", optarg);
+            break;
+        case 1203:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.evidence_artifact_path)) return 1;
+            eph_fmt(ctx.evidence_artifact_path, sizeof(ctx.evidence_artifact_path), "%s", optarg);
+            break;
+        case 1202:
+            if (strcmp(optarg, "core") && strcmp(optarg, "all")) return 1;
+            ctx.core_profile = !strcmp(optarg, "core");
+            break;
+        case 1200: {
+            char *end = NULL;
+            errno = 0;
+            ctx.page_table_root = strtoull(optarg, &end, 16);
+            if (errno || !isxdigit((unsigned char)*optarg) || *end || !ctx.page_table_root || ctx.page_table_root >= (1ULL << 52) || (ctx.page_table_root & 4095)) return 1;
+            break;
+        }
+        case 1201: {
+            char *end = NULL;
+            errno = 0;
+            unsigned long age = strtoul(optarg, &end, 10);
+            if (errno || !*optarg || *optarg == '-' || *end || !age || age > 86400) return 1;
+            ctx.evidence_max_age = (unsigned int)age;
+            break;
+        }
         case 1007:
             list_detectors = true;
             break;

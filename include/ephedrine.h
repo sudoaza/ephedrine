@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#define EPHEDRINE_VERSION "0.2.0-phase1"
+#define EPHEDRINE_VERSION "0.3.0"
 
 /* --- Enums --- */
 
@@ -16,6 +16,9 @@ typedef enum {
     EPH_ENGINE_BEHAVIORAL,
     EPH_ENGINE_PERSISTENCE,
     EPH_ENGINE_OUT_OF_BAND,
+    EPH_ENGINE_PLATFORM,
+    EPH_ENGINE_EVIDENCE,
+    EPH_ENGINE_FILE_INTEGRITY,
     EPH_ENGINE_COUNT
 } eph_engine_t;
 
@@ -49,7 +52,7 @@ int  eph_strset_add(eph_strset_t *set, const char *s);
 void eph_strset_sort(eph_strset_t *set);
 bool eph_strset_contains(const eph_strset_t *set, const char *s);
 
-/* --- Built-in T1-T13 taxonomy entry --- */
+/* --- Built-in technique taxonomy entry --- */
 
 typedef struct {
     const char *id;
@@ -108,12 +111,15 @@ typedef struct {
     eph_kmem_seg_t *segs;
     size_t          seg_count;
     uint16_t        machine;
+    uint64_t        page_table_root;
     uint64_t        phys_text_delta; /* vaddr - paddr for LiME dumps when resolved */
     bool            has_phys_delta;
 } eph_kmem_t;
 
 int  eph_kmem_open(eph_kmem_t *km, const char *path, const eph_kallsyms_t *ks);
 void eph_kmem_close(eph_kmem_t *km);
+int  eph_kmem_read_paddr(const eph_kmem_t *km, uint64_t paddr, void *buf, size_t len);
+void eph_kmem_set_page_table_root(eph_kmem_t *km, uint64_t paddr);
 int  eph_kmem_read_vaddr(const eph_kmem_t *km, uint64_t vaddr, void *buf, size_t len);
 int  eph_vmlinux_read_sym(const char *vmlinux_path,
                           const char *sym_name,
@@ -145,6 +151,10 @@ typedef struct {
     char             status_note[512];
     size_t           findings_count;
     double           duration_ms;
+    char             source[512];
+    char             verification[64];
+    char             coverage[1024];
+    uint64_t         observed_at;
 } eph_detector_result_t;
 
 typedef struct {
@@ -182,9 +192,27 @@ typedef struct {
     char btf_path[256];       /* Matching raw kernel BTF for typed callback reads */
     char vmlinux_path[256];   /* Optional unstripped vmlinux ELF for exact text diff */
 
+    char task_inventory_path[256];
+    uint64_t page_table_root;
+    char acquisition_id[128];
+    char firmware_image_path[256];
+    char firmware_baseline_path[256];
+    char baseline_path[256];
+    char baseline_digest[65];
+    char filesystem_root[256];
+    char evidence_path[256];
+    char evidence_artifact_path[256];
+    char evidence_signature_path[256];
+    char evidence_key_path[256];
+    char expected_nonce[128];
+    char expected_device[128];
+    char expected_policy[128];
+    unsigned int evidence_max_age;
+
     /* Runtime flags */
     int  engine_filter;       /* -1 = all, else eph_engine_t */
     char detector_filter[64]; /* "" = all */
+    bool core_profile;
     bool json_output;
     bool verbose;
     bool debug;
@@ -261,5 +289,12 @@ const eph_detector_t *eph_kernel_integrity_detectors(size_t *count);
 const eph_detector_t *eph_persistence_detectors(size_t *count);
 const eph_detector_t *eph_behavioral_detectors(size_t *count);
 const eph_detector_t *eph_out_of_band_detectors(size_t *count);
+const eph_detector_t *eph_dkom_detectors(size_t *count);
+const eph_detector_t *eph_platform_detectors(size_t *count);
+const eph_detector_t *eph_evidence_detectors(size_t *count);
+const eph_detector_t *eph_file_integrity_detectors(size_t *count);
+int eph_sha256_fd(int fd, char hex[65]);
+int eph_sha256_file(const char *path, char hex[65]);
+void eph_sha256_bytes(const void *data, size_t len, char hex[65]);
 
 #endif /* EPHEDRINE_H */

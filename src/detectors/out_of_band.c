@@ -43,6 +43,7 @@ static int open_memory_source(const eph_ctx_t *ctx,
                 path, strerror(-rc));
         return rc;
     }
+    eph_kmem_set_page_table_root(km, ctx->page_table_root);
     if (km->machine != EM_X86_64) {
         res->status = EPH_STATUS_DEGRADED;
         eph_fmt(res->status_note, sizeof(res->status_note), "unsupported memory architecture (x86-64 required)");

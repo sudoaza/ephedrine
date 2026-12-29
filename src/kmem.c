@@ -330,7 +330,6 @@ static int parse_lime_kmem(eph_kmem_t *km, const eph_kallsyms_t *ks) {
 
     km->kind = EPH_KMEM_LIME;
     km->machine = km->has_phys_delta ? EM_X86_64 : EM_NONE;
-    if (!km->has_phys_delta) return -ENOTSUP;
     return 0;
 }
 
@@ -377,31 +376,106 @@ void eph_kmem_close(eph_kmem_t *km) {
     km->fd = -1;
 }
 
-int eph_kmem_read_vaddr(const eph_kmem_t *km, uint64_t vaddr, void *buf, size_t len) {
-    if (!km || km->fd < 0 || !buf || len == 0) return -EINVAL;
+void eph_kmem_set_page_table_root(eph_kmem_t *km, uint64_t root) {
+    if (!km) return;
+    km->page_table_root = root && !(root & 0xfff) && root < (1ULL << 52) ? root : 0;
+    if (km->kind == EPH_KMEM_LIME && km->page_table_root) km->machine = EM_X86_64;
+}
 
-    if (km->kind == EPH_KMEM_ELF64) {
+int eph_kmem_read_paddr(const eph_kmem_t *km, uint64_t paddr, void *buf, size_t len) {
+    if (!km || km->fd < 0 || !buf || !len || len - 1 > UINT64_MAX - paddr) return -EINVAL;
+    unsigned char *out = buf;
+    while (len) {
+        const eph_kmem_seg_t *segment = NULL;
         for (size_t i = 0; i < km->seg_count; i++) {
             const eph_kmem_seg_t *s = &km->segs[i];
-            if (s->vaddr != 0 && vaddr >= s->vaddr &&
-                (vaddr - s->vaddr) <= s->size && len <= s->size - (vaddr - s->vaddr)) {
-                return pread_exact(km->fd, buf, len, s->file_off + (vaddr - s->vaddr));
+            if (paddr >= s->paddr && paddr - s->paddr < s->size) {
+                if (segment) return -EINVAL;
+                segment = s;
             }
         }
-        return -EFAULT;
-    }
-
-    if (km->kind == EPH_KMEM_LIME && km->has_phys_delta && vaddr >= km->phys_text_delta) {
-        uint64_t paddr = vaddr - km->phys_text_delta;
+        if (!segment) return -EFAULT;
+        uint64_t offset = paddr - segment->paddr;
+        size_t chunk = segment->size - offset < len ? (size_t)(segment->size - offset) : len;
         for (size_t i = 0; i < km->seg_count; i++) {
-            const eph_kmem_seg_t *s = &km->segs[i];
-            if (paddr >= s->paddr && (paddr - s->paddr) <= s->size && len <= s->size - (paddr - s->paddr)) {
-                return pread_exact(km->fd, buf, len, s->file_off + (paddr - s->paddr));
-            }
+            const eph_kmem_seg_t *other = &km->segs[i];
+            if (other == segment || !other->size) continue;
+            bool overlap = other->paddr <= paddr ? paddr - other->paddr < other->size : other->paddr - paddr < chunk;
+            if (overlap) return -EINVAL;
         }
+        if (segment->file_off > UINT64_MAX - offset) return -EOVERFLOW;
+        int rc = pread_exact(km->fd, out, chunk, segment->file_off + offset);
+        if (rc < 0) return rc;
+        paddr += chunk;
+        out += chunk;
+        len -= chunk;
     }
+    return 0;
+}
 
+static int translate_x86_64(const eph_kmem_t *km, uint64_t address, uint64_t *physical, size_t *available) {
+    bool upper = (address & (1ULL << 47)) != 0;
+    if ((upper && address >> 48 != 0xffff) || (!upper && address >> 48 != 0)) return -EFAULT;
+    uint64_t table = km->page_table_root;
+    const uint64_t mask = 0x000ffffffffff000ULL;
+    for (int shift = 39; shift >= 12; shift -= 9) {
+        uint64_t entry = 0;
+        int rc = eph_kmem_read_paddr(km, table + ((address >> shift) & 511) * 8, &entry, sizeof(entry));
+        if (rc < 0) return rc;
+        if (!(entry & 1)) return -EFAULT;
+        bool huge = (entry & (1ULL << 7)) && (shift == 30 || shift == 21);
+        if (shift == 39 && (entry & (1ULL << 7))) return -EINVAL;
+        if (huge || shift == 12) {
+            uint64_t offset_mask = (1ULL << shift) - 1;
+            if (huge && (entry & mask & offset_mask & ~(1ULL << 12))) return -EINVAL;
+            *physical = (entry & mask & ~offset_mask) | (address & offset_mask);
+            *available = (size_t)((1ULL << shift) - (address & offset_mask));
+            return 0;
+        }
+        table = entry & mask;
+    }
     return -EFAULT;
+}
+
+int eph_kmem_read_vaddr(const eph_kmem_t *km, uint64_t vaddr, void *buf, size_t len) {
+    if (!km || km->fd < 0 || !buf || !len || len - 1 > UINT64_MAX - vaddr) return -EINVAL;
+    unsigned char *out = buf;
+    while (len) {
+        int rc;
+        size_t chunk = len;
+        if (km->kind == EPH_KMEM_ELF64) {
+            const eph_kmem_seg_t *segment = NULL;
+            for (size_t i = 0; i < km->seg_count; i++) {
+                const eph_kmem_seg_t *s = &km->segs[i];
+                if (s->vaddr && vaddr >= s->vaddr && vaddr - s->vaddr < s->size) { segment = s; break; }
+            }
+            if (segment) {
+                uint64_t offset = vaddr - segment->vaddr;
+                chunk = segment->size - offset < len ? (size_t)(segment->size - offset) : len;
+                if (segment->file_off > UINT64_MAX - offset) return -EOVERFLOW;
+                rc = pread_exact(km->fd, out, chunk, segment->file_off + offset);
+            } else if (km->page_table_root && km->machine == EM_X86_64) {
+                uint64_t physical;
+                rc = translate_x86_64(km, vaddr, &physical, &chunk);
+                if (rc < 0) return rc;
+                if (chunk > len) chunk = len;
+                rc = eph_kmem_read_paddr(km, physical, out, chunk);
+            } else return -EFAULT;
+        } else if (km->kind == EPH_KMEM_LIME && km->page_table_root) {
+            uint64_t physical;
+            rc = translate_x86_64(km, vaddr, &physical, &chunk);
+            if (rc < 0) return rc;
+            if (chunk > len) chunk = len;
+            rc = eph_kmem_read_paddr(km, physical, out, chunk);
+        } else if (km->kind == EPH_KMEM_LIME && km->has_phys_delta && vaddr >= km->phys_text_delta) {
+            rc = eph_kmem_read_paddr(km, vaddr - km->phys_text_delta, out, chunk);
+        } else return -EFAULT;
+        if (rc < 0) return rc;
+        vaddr += chunk;
+        out += chunk;
+        len -= chunk;
+    }
+    return 0;
 }
 
 /* --- Native unstripped vmlinux ELF64 symbol byte reader --- */

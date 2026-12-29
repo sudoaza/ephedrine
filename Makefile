@@ -11,16 +11,7 @@ BUILD_DIR ?= build
 TARGET    := $(BUILD_DIR)/ephedrine
 BPF_OBJ   := $(BUILD_DIR)/sensor.bpf.o
 
-SRCS := \
-	src/main.c \
-	src/core.c \
-	src/kmem.c \
-	src/btf.c \
-	src/detectors/cross_view.c \
-	src/detectors/kernel_integrity.c \
-	src/detectors/persistence.c \
-	src/detectors/behavioral.c \
-	src/detectors/out_of_band.c
+SRCS := $(wildcard src/*.c) $(wildcard src/detectors/*.c)
 
 OBJS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SRCS)) $(BUILD_DIR)/embed_bpf.o
 
@@ -46,7 +37,7 @@ $(BUILD_DIR)/embed_bpf.o: src/bpf/embed_bpf.S $(BPF_OBJ)
 	@mkdir -p $(dir $@)
 	$(CC) '-DEPH_BPF_OBJECT="$(BPF_OBJ)"' -c -o $@ $<
 
-$(BUILD_DIR)/%.o: src/%.c include/ephedrine.h include/eph_events.h
+$(BUILD_DIR)/%.o: src/%.c include/ephedrine.h include/eph_events.h $(wildcard include/*.h)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(BUILD_FLAGS) -c -o $@ $<
 
@@ -70,4 +61,4 @@ lab: $(TARGET)
 
 .PHONY: test
 test:
-	python3 tests/test_regressions.py
+	python3 -m unittest discover -s tests -p 'test_*.py' -v

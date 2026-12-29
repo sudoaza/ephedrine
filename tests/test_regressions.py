@@ -51,7 +51,7 @@ class Regressions(unittest.TestCase):
         cls.root = Path(cls.temp.name)
         cls.flags = [os.environ.get('CC', 'gcc'), '-std=gnu11', '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-DEPH_STATIC_BUILD', '-I' + str(REPO / 'include')]
         cls.objects = []
-        sources = [REPO / 'src/core.c', REPO / 'src/kmem.c', REPO / 'src/btf.c', *sorted((REPO / 'src/detectors').glob('*.c'))]
+        sources = [p for p in sorted((REPO / 'src').glob('*.c')) if p.name != 'main.c'] + sorted((REPO / 'src/detectors').glob('*.c'))
         for source in sources:
             obj = cls.root / (source.stem + '.o')
             result = command([*cls.flags, '-c', source, '-o', obj])
@@ -116,6 +116,28 @@ class Regressions(unittest.TestCase):
         self.assertEqual(run.returncode, 1)
         self.assertIsNone(report)
 
+    def test_core_profile_retains_original_offline_scope(self):
+        run, report = self.scan('--profile', 'core')
+        self.assertEqual(len(report['detectors']), 3)
+        self.assertEqual(report['profile'], 'core')
+
+    def test_core_profile_rejects_extended_inputs(self):
+        run, report = self.scan('--profile', 'core', '-e', 'platform', offline=False)
+        self.assertEqual(run.returncode, 1)
+
+    def test_empty_input_paths_cannot_silently_change_source(self):
+        for option in ['--memdump','--kallsyms','--btf','--vmlinux','--bpf-obj','--detector']:
+            run = command([self.cli, option, ''], env=self.env)
+            self.assertEqual(run.returncode, 1, option)
+
+    def test_configured_inputs_cannot_be_silently_excluded(self):
+        run = command([self.cli, '-d', 'oob_syscall_table', '--evidence', 'receipt'], env=self.env)
+        self.assertEqual(run.returncode, 1)
+
+    def test_watch_cannot_silently_ignore_firmware_inputs(self):
+        run = command([self.cli, '--watch', '1', '--firmware-image', 'capture.bin'], env=self.env)
+        self.assertEqual(run.returncode, 1)
+
     def test_conflicting_engine_detector(self):
         run, _ = self.scan('-e', 'cross_view', '-d', 'ki_ebpf_inventory', offline=False)
         self.assertEqual(run.returncode, 1)
@@ -131,7 +153,7 @@ class Regressions(unittest.TestCase):
 
     def test_offline_has_no_live_detectors_or_host_metadata(self):
         run, report = self.scan()
-        self.assertEqual(len(report['detectors']), 3)
+        self.assertEqual({d['id'] for d in report['detectors']}, {'oob_syscall_table','oob_dispatcher_prologues','oob_vfs_ops_integrity','dkom_task_consistency','dkom_credential_integrity','dkom_module_integrity'})
         self.assertTrue(all(d['engine'] == 'out_of_band' for d in report['detectors']))
         self.assertTrue(report['kernel'].startswith('offline'))
         self.assertEqual(report['source'], str(self.dump))
@@ -286,6 +308,9 @@ class Regressions(unittest.TestCase):
         self.assertEqual(events[1]['comm'], 'x' * 16)
         self.assertEqual(events[2]['comm'], '\u00ffé')
         self.assertEqual(events[0]['phase'], 'attempt')
+        self.assertEqual([e['consumer_seq'] for e in events], [1,2,3,4])
+        self.assertEqual(events[3]['event'], 'SENSOR_HEARTBEAT')
+        self.assertTrue(all(e['sequence_source'] == 'consumer' for e in events))
 
     def watch_object(self):
         strings = b'\0.shstrtab\0tp/syscalls/sys_enter_kill\0'

@@ -461,3 +461,64 @@ techniques:
       - "Direct cred struct overwrite without calling commit_creds()"
     false_positive_notes:
       - "sudo, su, pkexec, passwd, and container runtimes legitimately escalate credentials via expected binaries."
+
+  - id: T14
+    name: Kernel object and credential consistency
+    class: dkom
+    detector_module:
+      - out_of_band.dkom_task_consistency
+      - out_of_band.dkom_credential_integrity
+      - out_of_band.dkom_module_integrity
+    scope: >
+      Typed coherent snapshot graphs and acquisition-bound process leader inventory. Credential structure checks do not determine authorization.
+
+  - id: T15
+    name: Telemetry continuity and integrity
+    class: telemetry_integrity
+    detector_module:
+      - evidence.ev_signed_receipt
+    scope: >
+      Signed witness sequence windows, reported loss, heartbeat freshness, and expected identity bindings.
+
+  - id: T16
+    name: Boot integrity and security posture
+    class: boot_integrity
+    detector_module:
+      - platform.pl_boot_posture
+      - evidence.ev_signed_receipt
+    scope: >
+      Local posture and optional authenticated external verifier statements. Native collection does not replay event logs or verify TPM quotes.
+
+  - id: T17
+    name: Firmware acquisition integrity
+    class: firmware_integrity
+    detector_module:
+      - platform.pl_firmware_integrity
+      - evidence.ev_signed_receipt
+    scope: >
+      Version inventory and supplied acquisition artifact digest comparison. Installed hardware authenticity requires independent evidence.
+
+  - id: T18
+    name: Hypervisor and host evidence
+    class: host_integrity
+    detector_module:
+      - platform.pl_virtualization_context
+      - evidence.ev_signed_receipt
+    scope: >
+      Local virtualization context and authenticated external scoped statements. Guest hints do not establish malicious hypervisor presence.
+
+  - id: T19
+    name: Trusted file baseline integrity
+    class: file_integrity
+    detector_module:
+      - file_integrity.fi_file_baseline
+    scope: >
+      Regular-file SHA-256 comparisons against a manifest pinned by an operator-provided digest.
+
+  - id: T20
+    name: Executable mapping provenance
+    class: process_memory
+    detector_module:
+      - file_integrity.fi_process_mappings
+    scope: >
+      Executable backing inventory for the observed proc namespace. Anonymous and deleted mappings are contextual observations, not injection verdicts.

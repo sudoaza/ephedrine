@@ -1,4 +1,4 @@
-#include "ephedrine.h"
+#include "eph_dkom.h"
 
 #include <errno.h>
 #include <linux/btf.h>
@@ -73,11 +73,14 @@ static int btf_index(btf_view_t *view, size_t type_size) {
     return 0;
 }
 
-int eph_btf_callbacks(const char *path, const char *variable,
-                      size_t *object_size, size_t *offsets, size_t capacity,
-                      size_t *count) {
-    *object_size = 0;
-    *count = 0;
+struct eph_btf {
+    char *raw;
+    btf_view_t view;
+};
+
+int eph_btf_open(eph_btf_t **out, const char *path) {
+    if (!out || !path) return -EINVAL;
+    *out = NULL;
     char *raw = NULL;
     size_t size = 0;
     int rc = eph_raw_read_file(path, &raw, &size);
@@ -105,6 +108,121 @@ int eph_btf_callbacks(const char *path, const char *variable,
     view.ids = calloc(h.type_len / sizeof(struct btf_type) + 1, sizeof(*view.ids));
     if (!view.ids) { free(raw); return -ENOMEM; }
     rc = btf_index(&view, h.type_len);
+    if (rc < 0) { free(view.ids); free(raw); return rc; }
+    eph_btf_t *btf = calloc(1, sizeof(*btf));
+    if (!btf) { free(view.ids); free(raw); return -ENOMEM; }
+    btf->raw = raw;
+    btf->view = view;
+    *out = btf;
+    return 0;
+}
+
+
+void eph_btf_close(eph_btf_t *btf) {
+    if (!btf) return;
+    free(btf->view.ids);
+    free(btf->raw);
+    free(btf);
+}
+
+static const struct btf_type *named_structure(const eph_btf_t *btf, const char *name) {
+    const struct btf_type *found = NULL;
+    for (size_t id = 1; id <= btf->view.count; id++) {
+        const struct btf_type *t = btf->view.ids[id];
+        if (BTF_INFO_KIND(t->info) != BTF_KIND_STRUCT || strcmp(btf_string(&btf->view, t->name_off), name)) continue;
+        if (found) return NULL;
+        found = t;
+    }
+    return found;
+}
+
+int eph_btf_structure_size(const eph_btf_t *btf, const char *name, size_t *size) {
+    if (!btf || !name || !size) return -EINVAL;
+    const struct btf_type *t = named_structure(btf, name);
+    if (!t) return -ENOENT;
+    *size = t->size;
+    return 0;
+}
+
+static size_t type_size(const btf_view_t *view, const struct btf_type *type, unsigned depth) {
+    if (!type || depth > 16) return 0;
+    switch (BTF_INFO_KIND(type->info)) {
+    case BTF_KIND_PTR: return sizeof(uint64_t);
+    case BTF_KIND_INT:
+    case BTF_KIND_ENUM:
+    case BTF_KIND_ENUM64:
+    case BTF_KIND_FLOAT:
+    case BTF_KIND_STRUCT:
+    case BTF_KIND_UNION: return type->size;
+    case BTF_KIND_ARRAY: {
+        const struct btf_array *array = (const struct btf_array *)(type + 1);
+        size_t element = type_size(view, btf_resolve(view, array->type), depth + 1);
+        return element && array->nelems <= SIZE_MAX / element ? element * array->nelems : 0;
+    }
+    default: return 0;
+    }
+}
+
+int eph_btf_member(const eph_btf_t *btf, const char *structure,
+                   const char *member_path, eph_btf_field_t *field) {
+    if (!btf || !structure || !member_path || !field || !*member_path || strlen(member_path) > 255) return -EINVAL;
+    if (*member_path == '.' || member_path[strlen(member_path) - 1] == '.' || strstr(member_path, "..")) return -EINVAL;
+    memset(field, 0, sizeof(*field));
+    const struct btf_type *object = named_structure(btf, structure);
+    if (!object) return -ENOENT;
+    char path[256];
+    memcpy(path, member_path, strlen(member_path) + 1);
+    char *save = NULL;
+    char *part = strtok_r(path, ".", &save);
+    size_t total = 0;
+    for (unsigned depth = 0; part && depth < 32; depth++) {
+        uint32_t kind = BTF_INFO_KIND(object->info);
+        if (kind != BTF_KIND_STRUCT && kind != BTF_KIND_UNION) return -EINVAL;
+        const struct btf_member *members = (const struct btf_member *)(object + 1);
+        const struct btf_member *member = NULL;
+        for (size_t i = 0; i < BTF_INFO_VLEN(object->info); i++) {
+            const char *name = btf_string(&btf->view, members[i].name_off);
+            if (!name) return -EINVAL;
+            if (!strcmp(name, part)) { if (member) return -EINVAL; member = &members[i]; }
+        }
+        if (!member) return -ENOENT;
+        uint32_t bits = member->offset;
+        if (BTF_INFO_KFLAG(object->info)) {
+            if (BTF_MEMBER_BITFIELD_SIZE(bits)) return -ENOTSUP;
+            bits = BTF_MEMBER_BIT_OFFSET(bits);
+        }
+        if (bits & 7) return -ENOTSUP;
+        size_t offset = bits / 8;
+        const struct btf_type *type = btf_resolve(&btf->view, member->type);
+        if (!type) return -EINVAL;
+        size_t size = type_size(&btf->view, type, 0);
+        if (offset > object->size || size > object->size - offset || total > SIZE_MAX - offset) return -EINVAL;
+        total += offset;
+        part = strtok_r(NULL, ".", &save);
+        if (part) { object = type; continue; }
+        field->offset = total;
+        field->size = size;
+        field->kind = BTF_INFO_KIND(type->info);
+        if (field->kind == BTF_KIND_ARRAY) {
+            const struct btf_array *array = (const struct btf_array *)(type + 1);
+            field->element_size = type_size(&btf->view, btf_resolve(&btf->view, array->type), 0);
+            field->element_count = array->nelems;
+            if (!field->element_size) return -EINVAL;
+        }
+        return 0;
+    }
+    return -EINVAL;
+}
+
+int eph_btf_callbacks(const char *path, const char *variable,
+                      size_t *object_size, size_t *offsets, size_t capacity,
+                      size_t *count) {
+    *object_size = 0;
+    *count = 0;
+    eph_btf_t *btf = NULL;
+    int rc = eph_btf_open(&btf, path);
+    if (rc < 0) return rc;
+    btf_view_t view = btf->view;
     const struct btf_type *object = NULL;
     if (rc < 0) goto done;
     for (size_t id = 1; id <= view.count; id++) {
@@ -136,7 +254,6 @@ int eph_btf_callbacks(const char *path, const char *variable,
     rc = *count ? 0 : -ENOENT;
 done:
     if (rc < 0) { *count = 0; *object_size = 0; }
-    free(view.ids);
-    free(raw);
+    eph_btf_close(btf);
     return rc;
 }

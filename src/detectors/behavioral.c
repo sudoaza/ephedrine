@@ -325,6 +325,8 @@ static int run_audit_iouring_dmesg(const eph_ctx_t *ctx,
  */
 
 static volatile sig_atomic_t g_watch_stop = 0;
+static uint64_t g_consumer_sequence;
+static char g_sensor_boot_id[64];
 
 static void handle_watch_sig(int sig) {
     (void)sig;
@@ -371,10 +373,26 @@ static void handle_bpf_event(const eph_ctx_t *ctx, const struct eph_bpf_event *e
                "\"event\": \"%s\", \"pid\": %u, \"uid\": %u, \"comm\": ",
                (unsigned long long)e->ts_ns, sev, tech, kind, e->tgid, e->uid);
         eph_json_string(e->comm, sizeof(e->comm));
-        printf(", \"arg0\": %d, \"arg1\": %d, \"phase\": \"attempt\"}\n", e->arg0, e->arg1);
+        printf(", \"arg0\": %d, \"arg1\": %d, \"phase\": \"attempt\", \"consumer_seq\": %llu, \"sequence_source\": \"consumer\", \"boot_id\": ", e->arg0, e->arg1, (unsigned long long)++g_consumer_sequence);
+        eph_json_string(g_sensor_boot_id, sizeof(g_sensor_boot_id));
+        printf("}\n");
     } else {
         printf("[%s] (%s) %-14s pid=%-6u uid=%-5u comm=%-16.16s arg0=%d arg1=%d\n",
                sev, tech, kind, e->tgid, e->uid, e->comm, e->arg0, e->arg1);
+    }
+    fflush(stdout);
+}
+
+static void emit_watch_heartbeat(const eph_ctx_t *ctx, uint64_t ns, size_t attached, size_t cpu_attachments) {
+    uint64_t sequence = ++g_consumer_sequence;
+    if (ctx->json_output) {
+        printf("{\"event\": \"SENSOR_HEARTBEAT\", \"consumer_seq\": %llu, \"sequence_source\": \"consumer\", \"ts_monotonic_ns\": %llu, \"attached\": %zu, \"cpu_attachments\": %zu, \"boot_id\": ",
+               (unsigned long long)sequence, (unsigned long long)ns, attached, cpu_attachments);
+        eph_json_string(g_sensor_boot_id, sizeof(g_sensor_boot_id));
+        printf("}\n");
+    } else {
+        printf("[INFO] (T15) SENSOR_HEARTBEAT consumer_seq=%llu boot_id=%s attached=%zu cpu_attachments=%zu\n",
+               (unsigned long long)sequence, g_sensor_boot_id, attached, cpu_attachments);
     }
     fflush(stdout);
 }
@@ -716,6 +734,16 @@ int eph_watch_bpf_sensor(const eph_ctx_t *ctx) {
     const uint8_t *ring_data = (const uint8_t *)prod_map + page_sz;
 
     g_watch_stop = 0;
+    g_consumer_sequence = 0;
+    g_sensor_boot_id[0] = 0;
+    char boot_path[512], *boot = NULL;
+    eph_fmt(boot_path, sizeof(boot_path), "%s/sys/kernel/random/boot_id", ctx->proc_root);
+    if (eph_raw_read_file(boot_path, &boot, NULL) == 0 && boot) {
+        char *newline = strchr(boot, '\n');
+        if (newline) *newline = 0;
+        eph_fmt(g_sensor_boot_id, sizeof(g_sensor_boot_id), "%s", boot);
+        free(boot);
+    }
     signal(SIGINT, handle_watch_sig);
     signal(SIGTERM, handle_watch_sig);
 
@@ -726,6 +754,7 @@ int eph_watch_bpf_sensor(const eph_ctx_t *ctx) {
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
     int result = 0;
+    int64_t last_heartbeat_ns = 0;
     while (!g_watch_stop) {
         struct pollfd pfd = { .fd = map_fd, .events = POLLIN };
         int prc = poll(&pfd, 1, 250);
@@ -740,6 +769,10 @@ int eph_watch_bpf_sensor(const eph_ctx_t *ctx) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         int64_t elapsed_ns = (int64_t)(now.tv_sec - start.tv_sec) * 1000000000LL + now.tv_nsec - start.tv_nsec;
+        if (elapsed_ns - last_heartbeat_ns >= 1000000000LL) {
+            emit_watch_heartbeat(ctx, (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec, attached, perf_count);
+            last_heartbeat_ns = elapsed_ns;
+        }
         if (ctx->watch_seconds > 0 && elapsed_ns >= (int64_t)ctx->watch_seconds * 1000000000LL) {
             break;
         }
@@ -762,9 +795,9 @@ int eph_watch_bpf_sensor(const eph_ctx_t *ctx) {
     if (sys_bpf(BPF_MAP_LOOKUP_ELEM, &lookup, sizeof(lookup)) < 0) result = -errno;
     if (lost || pending) result = -ENOBUFS;
     if (ctx->json_output) {
-        printf("{\"event\": \"SENSOR_SUMMARY\", \"complete\": %s, \"lost_events\": %llu, \"pending_bytes\": %llu, \"attached\": %zu, \"expected\": %zu, \"cpu_attachments\": %zu}\n",
+        printf("{\"event\": \"SENSOR_SUMMARY\", \"complete\": %s, \"lost_events\": %llu, \"pending_bytes\": %llu, \"attached\": %zu, \"expected\": %zu, \"cpu_attachments\": %zu, \"consumer_seq\": %llu, \"sequence_source\": \"consumer\"}\n",
                result ? "false" : "true", (unsigned long long)lost, (unsigned long long)pending,
-               attached, expected, perf_count);
+               attached, expected, perf_count, (unsigned long long)++g_consumer_sequence);
     } else {
         fprintf(stderr, "Sensor complete=%s lost=%llu pending_bytes=%llu\n", result ? "no" : "yes", (unsigned long long)lost, (unsigned long long)pending);
     }
