@@ -195,7 +195,9 @@ int eph_raw_read_file(const char *path, char **out_buf, size_t *out_len) {
     for (;;) {
         if (len + 4096 >= cap) {
             if (cap >= (64u * 1024u * 1024u)) {
-                break;
+                free(buf);
+                syscall(SYS_close, fd);
+                return -EFBIG;
             }
             size_t new_cap = cap * 2;
             char *grown = realloc(buf, new_cap);
@@ -304,7 +306,7 @@ int eph_report_add_finding(eph_report_t *report,
     if (report->finding_count == report->finding_cap) {
         size_t new_cap = report->finding_cap ? report->finding_cap * 2 : 32;
         eph_finding_t *grown = realloc(report->findings, new_cap * sizeof(*grown));
-        if (!grown) return -ENOMEM;
+        if (!grown) { report->storage_error = true; return -ENOMEM; }
         report->findings = grown;
         report->finding_cap = new_cap;
     }
@@ -325,7 +327,7 @@ int eph_report_add_result(eph_report_t *report, const eph_detector_result_t *res
     if (report->result_count == report->result_cap) {
         size_t new_cap = report->result_cap ? report->result_cap * 2 : 16;
         eph_detector_result_t *grown = realloc(report->results, new_cap * sizeof(*grown));
-        if (!grown) return -ENOMEM;
+        if (!grown) { report->storage_error = true; return -ENOMEM; }
         report->results = grown;
         report->result_cap = new_cap;
     }
@@ -375,6 +377,13 @@ int eph_ctx_init(eph_ctx_t *ctx) {
 
     ctx->euid = geteuid();
     ctx->is_root = (ctx->euid == 0);
+
+    if (ctx->memdump_path[0]) {
+        eph_fmt(ctx->kernel_release, sizeof(ctx->kernel_release), "offline (see acquisition metadata)");
+        eph_fmt(ctx->arch, sizeof(ctx->arch), "from memory image");
+        eph_strset_init(&ctx->proc_modules);
+        return eph_kallsyms_load(&ctx->kallsyms, ctx->kallsyms_path);
+    }
 
     struct utsname uts;
     if (uname(&uts) == 0) {
@@ -429,6 +438,47 @@ static const eph_registry_fn g_registries[] = {
     eph_behavioral_detectors,
     eph_out_of_band_detectors,
 };
+
+int eph_validate_selection(eph_ctx_t *ctx, bool watch_mode) {
+    if (ctx->memdump_path[0]) {
+        if (watch_mode || !ctx->kallsyms_path[0] ||
+            (ctx->engine_filter >= 0 && ctx->engine_filter != EPH_ENGINE_OUT_OF_BAND)) return -EINVAL;
+        ctx->engine_filter = EPH_ENGINE_OUT_OF_BAND;
+    } else if (ctx->kallsyms_path[0]) {
+        /* Saved symbols must never be compared with the analysis host's modules. */
+        if (watch_mode || (ctx->engine_filter >= 0 && ctx->engine_filter != EPH_ENGINE_OUT_OF_BAND)) return -EINVAL;
+        ctx->engine_filter = EPH_ENGINE_OUT_OF_BAND;
+    }
+    if (watch_mode && (ctx->detector_filter[0] || ctx->engine_filter >= 0)) return -EINVAL;
+    size_t matches = 0;
+    for (size_t r = 0; r < sizeof(g_registries) / sizeof(g_registries[0]); r++) {
+        size_t n = 0;
+        const eph_detector_t *d = g_registries[r](&n);
+        for (size_t i = 0; i < n; i++) {
+            if (ctx->engine_filter >= 0 && ctx->engine_filter != (int)d[i].engine) continue;
+            if (ctx->detector_filter[0] && strcmp(ctx->detector_filter, d[i].id)) continue;
+            matches++;
+        }
+    }
+    return matches ? 0 : -EINVAL;
+}
+
+bool eph_report_complete(const eph_report_t *report) {
+    if (!report->result_count || report->storage_error) return false;
+    for (size_t i = 0; i < report->result_count; i++) {
+        if (report->results[i].status == EPH_STATUS_ERROR ||
+            report->results[i].status == EPH_STATUS_DEGRADED) return false;
+    }
+    return true;
+}
+
+int eph_report_exit_code(const eph_report_t *report) {
+    int code = eph_report_complete(report) ? 0 : 1;
+    for (size_t i = 0; i < report->finding_count; i++) {
+        if (report->findings[i].severity >= EPH_SEV_HIGH) { code |= 2; break; }
+    }
+    return code;
+}
 
 void eph_list_detectors(void) {
     printf("%-28s %-18s %-14s %-5s %s\n",
@@ -537,6 +587,7 @@ void eph_report_print_text(const eph_ctx_t *ctx, const eph_report_t *report) {
         }
     }
 
+    printf("\nScan complete: %s\n", eph_report_complete(report) ? "yes" : "no");
     printf("\nFindings (%zu total: CRITICAL=%zu HIGH=%zu MEDIUM=%zu LOW=%zu INFO=%zu):\n",
            report->finding_count,
            sev_counts[EPH_SEV_CRITICAL],
@@ -570,10 +621,23 @@ void eph_report_print_text(const eph_ctx_t *ctx, const eph_report_t *report) {
     printf("\n");
 }
 
-static void print_json_escaped(const char *s) {
+static size_t json_utf8_width(const unsigned char *p, size_t remaining) {
+    size_t width = *p >= 0xc2 && *p <= 0xdf ? 2 :
+                   *p >= 0xe0 && *p <= 0xef ? 3 :
+                   *p >= 0xf0 && *p <= 0xf4 ? 4 : 0;
+    if (!width || width > remaining) return 0;
+    for (size_t i = 1; i < width; i++) {
+        if (p[i] < 0x80 || p[i] > 0xbf) return 0;
+    }
+    if ((*p == 0xe0 && p[1] < 0xa0) || (*p == 0xed && p[1] >= 0xa0) ||
+        (*p == 0xf0 && p[1] < 0x90) || (*p == 0xf4 && p[1] >= 0x90)) return 0;
+    return width;
+}
+
+void eph_json_string(const char *s, size_t max_len) {
     putchar('"');
     if (s) {
-        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        for (const unsigned char *p = (const unsigned char *)s; max_len && *p; p++, max_len--) {
             switch (*p) {
             case '"':  fputs("\\\"", stdout); break;
             case '\\': fputs("\\\\", stdout); break;
@@ -585,6 +649,16 @@ static void print_json_escaped(const char *s) {
             default:
                 if (*p < 0x20) {
                     printf("\\u%04x", *p);
+                } else if (*p >= 0x80) {
+                    size_t width = json_utf8_width(p, max_len);
+                    if (width) {
+                        fwrite(p, 1, width, stdout);
+                        p += width - 1;
+                        max_len -= width - 1;
+                    } else {
+                        /* Linux names may contain arbitrary non-UTF-8 bytes. */
+                        printf("\\u%04x", *p);
+                    }
                 } else {
                     putchar((int)*p);
                 }
@@ -595,6 +669,8 @@ static void print_json_escaped(const char *s) {
     putchar('"');
 }
 
+static void print_json_escaped(const char *s) { eph_json_string(s, SIZE_MAX); }
+
 void eph_report_print_json(const eph_ctx_t *ctx, const eph_report_t *report) {
     printf("{\n");
     printf("  \"version\": "); print_json_escaped(EPHEDRINE_VERSION); printf(",\n");
@@ -603,6 +679,9 @@ void eph_report_print_json(const eph_ctx_t *ctx, const eph_report_t *report) {
     printf("  \"euid\": %u,\n", (unsigned)ctx->euid);
     printf("  \"privileged\": %s,\n", ctx->is_root ? "true" : "false");
 
+    printf("  \"complete\": %s,\n", eph_report_complete(report) ? "true" : "false");
+    printf("  \"exit_code\": %d,\n", eph_report_exit_code(report));
+    printf("  \"source\": "); print_json_escaped(ctx->memdump_path[0] ? ctx->memdump_path : "live"); printf(",\n");
     printf("  \"detectors\": [\n");
     for (size_t i = 0; i < report->result_count; i++) {
         const eph_detector_result_t *r = &report->results[i];

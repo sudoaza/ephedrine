@@ -4,6 +4,7 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -187,6 +188,7 @@ size_t eph_kallsyms_func_size(const eph_kallsyms_t *ks, uint64_t addr, size_t ma
 /* --- Native kernel memory reader (ELF64 /proc/kcore & vmcore + LiME) --- */
 
 static int pread_exact(int fd, void *buf, size_t len, uint64_t off) {
+    if (off > INT64_MAX || len > (uint64_t)INT64_MAX - off) return -EOVERFLOW;
     uint8_t *dst = (uint8_t *)buf;
     size_t done = 0;
     while (done < len) {
@@ -207,14 +209,20 @@ static int parse_elf64_kmem(eph_kmem_t *km) {
     if (rc < 0) return rc;
 
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64) {
+        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_DATA] != ELFDATA2LSB || ehdr.e_ident[EI_VERSION] != EV_CURRENT) {
         return -EINVAL;
     }
     if (ehdr.e_phnum == 0 || ehdr.e_phentsize != sizeof(Elf64_Phdr)) {
         return -EINVAL;
     }
 
+    struct stat st;
+    if (fstat(km->fd, &st) < 0) return -errno;
     size_t ph_bytes = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
+    if (st.st_size < 0 || ehdr.e_phoff > (uint64_t)st.st_size ||
+        ph_bytes > (uint64_t)st.st_size - ehdr.e_phoff) return -EINVAL;
+    km->machine = ehdr.e_machine;
     Elf64_Phdr *phdrs = malloc(ph_bytes);
     if (!phdrs) return -ENOMEM;
 
@@ -232,6 +240,12 @@ static int parse_elf64_kmem(eph_kmem_t *km) {
 
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
         if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_filesz == 0) continue;
+        if (phdrs[i].p_offset > (uint64_t)st.st_size ||
+            phdrs[i].p_filesz > (uint64_t)st.st_size - phdrs[i].p_offset ||
+            phdrs[i].p_filesz > UINT64_MAX - phdrs[i].p_vaddr) {
+            free(phdrs);
+            return -EINVAL;
+        }
         eph_kmem_seg_t *seg = &km->segs[km->seg_count++];
         seg->vaddr = phdrs[i].p_vaddr;
         seg->paddr = phdrs[i].p_paddr;
@@ -254,20 +268,16 @@ static int parse_lime_kmem(eph_kmem_t *km, const eph_kallsyms_t *ks) {
     km->segs = calloc(cap, sizeof(*km->segs));
     if (!km->segs) return -ENOMEM;
 
-    while (off + sizeof(struct lime_header) <= fsize) {
+    while (off < fsize) {
+        if (fsize - off < sizeof(struct lime_header)) return -EINVAL;
         struct lime_header hdr;
-        if (pread_exact(km->fd, &hdr, sizeof(hdr), off) < 0) break;
-        if (hdr.magic != LIME_MAGIC || hdr.e_addr < hdr.s_addr) {
-            if (km->seg_count == 0) {
-                free(km->segs);
-                km->segs = NULL;
-                return -EINVAL;
-            }
-            break;
+        if (pread_exact(km->fd, &hdr, sizeof(hdr), off) < 0) return -EIO;
+        if (hdr.magic != LIME_MAGIC || hdr.version != 1 || hdr.e_addr < hdr.s_addr || hdr.e_addr == UINT64_MAX) {
+            return -EINVAL;
         }
         uint64_t seg_size = hdr.e_addr - hdr.s_addr + 1;
         uint64_t data_off = off + sizeof(struct lime_header);
-        if (data_off + seg_size > fsize) break;
+        if (seg_size > fsize - data_off) return -EINVAL;
 
         if (km->seg_count == cap) {
             cap *= 2;
@@ -319,6 +329,8 @@ static int parse_lime_kmem(eph_kmem_t *km, const eph_kallsyms_t *ks) {
     }
 
     km->kind = EPH_KMEM_LIME;
+    km->machine = km->has_phys_delta ? EM_X86_64 : EM_NONE;
+    if (!km->has_phys_delta) return -ENOTSUP;
     return 0;
 }
 
@@ -372,7 +384,7 @@ int eph_kmem_read_vaddr(const eph_kmem_t *km, uint64_t vaddr, void *buf, size_t 
         for (size_t i = 0; i < km->seg_count; i++) {
             const eph_kmem_seg_t *s = &km->segs[i];
             if (s->vaddr != 0 && vaddr >= s->vaddr &&
-                (vaddr - s->vaddr) + len <= s->size) {
+                (vaddr - s->vaddr) <= s->size && len <= s->size - (vaddr - s->vaddr)) {
                 return pread_exact(km->fd, buf, len, s->file_off + (vaddr - s->vaddr));
             }
         }
@@ -383,7 +395,7 @@ int eph_kmem_read_vaddr(const eph_kmem_t *km, uint64_t vaddr, void *buf, size_t 
         uint64_t paddr = vaddr - km->phys_text_delta;
         for (size_t i = 0; i < km->seg_count; i++) {
             const eph_kmem_seg_t *s = &km->segs[i];
-            if (paddr >= s->paddr && (paddr - s->paddr) + len <= s->size) {
+            if (paddr >= s->paddr && (paddr - s->paddr) <= s->size && len <= s->size - (paddr - s->paddr)) {
                 return pread_exact(km->fd, buf, len, s->file_off + (paddr - s->paddr));
             }
         }
@@ -394,85 +406,62 @@ int eph_kmem_read_vaddr(const eph_kmem_t *km, uint64_t vaddr, void *buf, size_t 
 
 /* --- Native unstripped vmlinux ELF64 symbol byte reader --- */
 
-int eph_vmlinux_read_sym(const char *vmlinux_path,
-                         const char *sym_name,
-                         uint8_t *out_buf,
-                         size_t max_len,
-                         size_t *out_len) {
-    if (!vmlinux_path || !sym_name || !out_buf || max_len == 0) return -EINVAL;
+int eph_vmlinux_read_sym(const char *vmlinux_path, const char *sym_name,
+                         uint8_t *out_buf, size_t max_len, size_t *out_len) {
+    if (!vmlinux_path || !sym_name || !out_buf || !max_len) return -EINVAL;
     if (out_len) *out_len = 0;
-
     int fd = eph_raw_openat(AT_FDCWD, vmlinux_path, O_RDONLY);
     if (fd < 0) return -errno;
-
-    Elf64_Ehdr ehdr;
-    int rc = pread_exact(fd, &ehdr, sizeof(ehdr), 0);
-    if (rc < 0 || memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
-        ehdr.e_shnum == 0 || ehdr.e_shentsize != sizeof(Elf64_Shdr)) {
-        close(fd);
-        return -EINVAL;
+    int rc = -EINVAL;
+    Elf64_Shdr *sections = NULL;
+    Elf64_Ehdr h;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size < 0 || pread_exact(fd, &h, sizeof(h), 0) < 0) goto done;
+    uint64_t file_size = (uint64_t)st.st_size;
+    if (memcmp(h.e_ident, ELFMAG, SELFMAG) || h.e_ident[EI_CLASS] != ELFCLASS64 ||
+        h.e_ident[EI_DATA] != ELFDATA2LSB || h.e_machine != EM_X86_64 ||
+        !h.e_shnum || h.e_shentsize != sizeof(Elf64_Shdr) || h.e_shoff > file_size ||
+        (size_t)h.e_shnum * sizeof(Elf64_Shdr) > file_size - h.e_shoff) goto done;
+    sections = malloc((size_t)h.e_shnum * sizeof(*sections));
+    if (!sections) { rc = -ENOMEM; goto done; }
+    if (pread_exact(fd, sections, (size_t)h.e_shnum * sizeof(*sections), h.e_shoff) < 0) goto done;
+    for (size_t i = 0; i < h.e_shnum; i++) {
+        if (sections[i].sh_type != SHT_NOBITS && (sections[i].sh_offset > file_size ||
+            sections[i].sh_size > file_size - sections[i].sh_offset)) goto done;
     }
-
-    size_t sh_bytes = (size_t)ehdr.e_shnum * sizeof(Elf64_Shdr);
-    Elf64_Shdr *shdrs = malloc(sh_bytes);
-    if (!shdrs) {
-        close(fd);
-        return -ENOMEM;
-    }
-    rc = pread_exact(fd, shdrs, sh_bytes, ehdr.e_shoff);
-    if (rc < 0) {
-        free(shdrs);
-        close(fd);
-        return rc;
-    }
-
     rc = -ENOENT;
-    for (uint16_t i = 0; i < ehdr.e_shnum; i++) {
-        if (shdrs[i].sh_type != SHT_SYMTAB) continue;
-        if (shdrs[i].sh_link >= ehdr.e_shnum) continue;
-
-        const Elf64_Shdr *str_sh = &shdrs[shdrs[i].sh_link];
-        char *strtab = malloc(str_sh->sh_size);
-        Elf64_Sym *syms = malloc(shdrs[i].sh_size);
-        if (!strtab || !syms) {
-            free(strtab);
-            free(syms);
-            rc = -ENOMEM;
+    for (size_t i = 0; i < h.e_shnum; i++) {
+        Elf64_Shdr *sh = &sections[i];
+        if (sh->sh_type != SHT_SYMTAB) continue;
+        if (sh->sh_link >= h.e_shnum || sh->sh_entsize != sizeof(Elf64_Sym) ||
+            sh->sh_size % sizeof(Elf64_Sym)) { rc = -EINVAL; goto done; }
+        Elf64_Shdr *strings = &sections[sh->sh_link];
+        if (strings->sh_type != SHT_STRTAB || !strings->sh_size ||
+            strings->sh_size > 64u * 1024u * 1024u) { rc = -EINVAL; goto done; }
+        char *names = malloc(strings->sh_size);
+        if (!names) { rc = -ENOMEM; goto done; }
+        if (pread_exact(fd, names, strings->sh_size, strings->sh_offset) < 0) { free(names); rc = -EIO; goto done; }
+        for (size_t j = 0; j < sh->sh_size / sizeof(Elf64_Sym); j++) {
+            Elf64_Sym sym;
+            if (pread_exact(fd, &sym, sizeof(sym), sh->sh_offset + j * sizeof(sym)) < 0) { rc = -EIO; break; }
+            if (sym.st_name >= strings->sh_size ||
+                !memchr(names + sym.st_name, 0, strings->sh_size - sym.st_name)) { rc = -EINVAL; break; }
+            if (strcmp(names + sym.st_name, sym_name)) continue;
+            if (!sym.st_shndx || sym.st_shndx >= h.e_shnum) { rc = -EINVAL; break; }
+            Elf64_Shdr *target = &sections[sym.st_shndx];
+            if (target->sh_type == SHT_NOBITS || sym.st_value < target->sh_addr) { rc = -EINVAL; break; }
+            uint64_t offset = sym.st_value - target->sh_addr;
+            if (offset >= target->sh_size || !sym.st_size || sym.st_size > target->sh_size - offset) { rc = -EINVAL; break; }
+            size_t want = sym.st_size < max_len ? (size_t)sym.st_size : max_len;
+            rc = pread_exact(fd, out_buf, want, target->sh_offset + offset);
+            if (!rc && out_len) *out_len = want;
             break;
         }
-
-        if (pread_exact(fd, strtab, str_sh->sh_size, str_sh->sh_offset) == 0 &&
-            pread_exact(fd, syms, shdrs[i].sh_size, shdrs[i].sh_offset) == 0) {
-            size_t nsyms = shdrs[i].sh_size / sizeof(Elf64_Sym);
-            for (size_t s = 0; s < nsyms; s++) {
-                if (syms[s].st_name >= str_sh->sh_size) continue;
-                if (strcmp(strtab + syms[s].st_name, sym_name) != 0) continue;
-                if (syms[s].st_shndx == SHN_UNDEF || syms[s].st_shndx >= ehdr.e_shnum) continue;
-
-                const Elf64_Shdr *target_sh = &shdrs[syms[s].st_shndx];
-                if (syms[s].st_value < target_sh->sh_addr) continue;
-                uint64_t sec_off = syms[s].st_value - target_sh->sh_addr;
-                size_t want = syms[s].st_size ? (size_t)syms[s].st_size : max_len;
-                if (want > max_len) want = max_len;
-                if (sec_off + want > target_sh->sh_size) {
-                    want = (size_t)(target_sh->sh_size - sec_off);
-                }
-
-                if (pread_exact(fd, out_buf, want, target_sh->sh_offset + sec_off) == 0) {
-                    if (out_len) *out_len = want;
-                    rc = 0;
-                }
-                break;
-            }
-        }
-
-        free(strtab);
-        free(syms);
-        if (rc == 0) break;
+        free(names);
+        if (rc != -ENOENT) break;
     }
-
-    free(shdrs);
+done:
+    free(sections);
     close(fd);
     return rc;
 }

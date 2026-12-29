@@ -4,8 +4,8 @@ Ephedrine is a self-contained Linux rootkit detection framework written in C11 a
 
 ## Features
 
-- **5 detection engines** covering techniques `T1`–`T13` (`data/techniques.yaml`):
-  - `cross_view`: `/sys/module` vs `/proc/modules` (`cv_proc_sysfs_modules`), `cgroup.procs` vs `/proc` (`cv_proc_cgroup_procs`), libc `readdir()` vs raw `SYS_getdents64` (`cv_libc_vs_syscall_dir`).
+- **5 detection engines** collecting indicators associated with techniques `T1`–`T13` (`data/techniques.yaml`):
+  - `cross_view`: `/sys/module` vs `/proc/modules` (`cv_proc_sysfs_modules`), `cgroup.procs` vs `/proc` (`cv_proc_cgroup_procs`), libc `readdir()` vs raw `SYS_getdents64` (`cv_libc_vs_syscall_dir`, applicable to the dynamic build).
   - `kernel_integrity`: `/proc/kallsyms` module ownership & rootkit signatures (`ki_kallsyms_modules`), taint/tracefs `enabled_functions`/debugfs `kprobes` (`ki_ftrace_kprobes_taint`), raw `SYS_bpf` program & map inventory (`ki_ebpf_inventory`).
   - `persistence`: `/etc/ld.so.preload`, process `LD_PRELOAD`/`LD_AUDIT`, suspicious `/proc/*/maps` (`pe_ld_preload`), udev/modprobe/modules-load/staged `.ko` (`pe_loader_paths`).
   - `behavioral`: `kthreadd` (PID 2) userland lineage (`bh_kthread_lineage`), `io_uring` fds, auditd rules & `/dev/kmsg` (`bh_audit_iouring_dmesg`), plus a native embedded eBPF tracepoint sensor (`--watch`).
@@ -14,11 +14,12 @@ Ephedrine is a self-contained Linux rootkit detection framework written in C11 a
 
 ## Build
 
-Requirements: `gcc` (with static libc for `make`, or use `make dynamic`) and `clang` (with BPF target).
+Requirements include `gcc` with static libc for `make`, `clang` with the BPF target, Linux UAPI headers, and the build-time BPF helper headers provided by `libbpf-dev`. The executable has no libbpf runtime dependency. Debian and Ubuntu builds use the compiler multiarch include directory for Linux types. `BPF_CPPFLAGS` can supply additional include paths.
 
 ```bash
 make            # static binary -> build/ephedrine
-make dynamic    # fallback if static libc.a is not installed
+make dynamic    # dynamic binary -> build/dynamic/ephedrine
+make test       # unprivileged regression tests, requires GCC and Python 3
 ```
 
 ## Usage
@@ -30,16 +31,24 @@ sudo ./build/ephedrine --verbose             # include INFO findings (e.g. io_ur
 sudo ./build/ephedrine -e out_of_band        # run a single engine
 sudo ./build/ephedrine -d oob_syscall_table  # run a single detector
 sudo ./build/ephedrine --watch 30            # run embedded eBPF sensor for 30s
-sudo ./build/ephedrine --memdump dump.lime --kallsyms ks.txt  # offline memory forensics
+sudo ./build/ephedrine --memdump dump.lime --kallsyms ks.txt --btf kernel.btf  # offline memory forensics
 ./build/ephedrine --list-detectors
 ./build/ephedrine --list-techniques
 ```
 
-Exit codes: `0` clean / low-medium only, `1` runtime error, `2` one or more `HIGH`/`CRITICAL` findings.
+Exit code `0` means the selected checks completed without HIGH or CRITICAL findings. Code `1` indicates a CLI error or incomplete checks, code `2` indicates completed checks with alerts, and code `3` indicates alerts alongside incomplete checks. JSON reports expose `complete`, `exit_code`, and `source`. DEGRADED and ERROR results make a scan incomplete. SKIPPED marks an intentionally inapplicable diagnostic, currently the libc comparison in the static build.
+
+Offline dumps require their saved kallsyms file and automatically select the three memory detectors. They never scan the analysis host's modules, processes, or persistence paths. Saved kallsyms without a dump also limits selection to memory detectors. Report metadata identifies offline acquisition rather than the analysis host's kernel. Supply symbols, raw BTF, and vmlinux from the same kernel and acquisition.
+
+VFS checks resolve actual BTF variable types and read only direct function-pointer members within those objects. Live scans use `/sys/kernel/btf/vmlinux` by default. Offline scans require `--btf` for these checks. Missing variable types or unavailable callback reads produce DEGRADED status. Guessed object layouts are never used. The memory integrity checks currently support little-endian x86-64. LiME translation requires a resolvable x86 kernel-text mapping and does not provide general page-table translation.
+
+An optional vmlinux byte comparison reports completion counts and preserves differences as MEDIUM review findings. Kernel alternatives, ftrace, and livepatches legitimately modify runtime text. Verify build identity and authorized patch state before attributing a difference to malware. Live `/proc/kcore` is supplied by the kernel being examined. Acquisition provenance determines the trust boundary.
+
+Watch mode emits JSON Lines with bounded, escaped process names and labels syscall-entry observations as attempts. It attaches every sensor tracepoint to online CPUs, rejects partial attachment, accounts for ring-buffer reservation losses, and emits a final `SENSOR_SUMMARY`. Watch exit code `0` means monitoring completed with no reported loss or pending data. It does not summarize event severities into scan alert codes. CPU hotplug during monitoring requires a sensor restart. Audit rule-file checks describe configuration presence and do not establish active kernel audit policy.
 
 ## Validation Lab (QEMU/KVM)
 
-The lab under `lab/` boots a disposable KVM guest with minimal, benign fixtures reproducing each active rootkit class in `data/rootkits.yaml`, runs a clean baseline scan, plants the fixtures, rescans, exercises `--watch`, and asserts `PASS`/`FAIL` for every expected detector.
+The lab under `lab/` boots a disposable KVM guest with benign fixtures for selected mechanisms in the corpus. Both clean and planted scans use identical verbosity. The host validator parses complete JSON reports, verifies the detector set and completion status, matches detector, technique, severity, and fixture artifact together, and checks watch readiness and loss accounting. Scanner errors, malformed or truncated output, incomplete memory checks, and failed assertions fail `make lab`. These mechanism fixtures do not establish coverage of every variant in `data/rootkits.yaml`.
 
 **Never load lab fixtures or plant artifacts on your host.** They run only inside the guest VM.
 
@@ -47,6 +56,8 @@ The lab under `lab/` boots a disposable KVM guest with minimal, benign fixtures 
 
 - `qemu-system-x86_64` with `/dev/kvm`, `mkfs.ext4` (`e2fsprogs`)
 - Kernel headers matching the guest kernel (`LAB_KVER`) and a matching `vmlinuz` at `LAB_KERNEL`
+- Python 3 on the host for `lab/validate.py`, with no guest Python requirement
+- Guest kallsyms addresses, `/proc/kcore`, tracing/debugfs, and kernel BTF variable types readable for the asserted checks
 
 ### Running the lab
 
@@ -85,4 +96,6 @@ Optional overrides:
 2. Add a minimal, benign reproduction of its detection-relevant mechanism:
    - **Kernel-space**: extend `lab/testmod/eph_testhide.c` (keep it no-op / non-destructive).
    - **Userland**: add a mode to `/opt/lab/eph_fixture_user` in `lab/build_rootfs.sh` or plant a file in `plant()` inside `lab/init.sh`.
-3. Add an `assert_match` check in `check_assertions()` in `lab/init.sh` and run `make lab`.
+3. Add a structured expectation to `lab/validate.py`, add regression cases to `tests/test_regressions.py`, and run `make test` and `make lab`.
+
+The regression suite uses synthetic memory images, BTF, isolated filesystem trees, and mocked watch syscalls. It never loads a kernel module, attaches BPF, or plants host persistence. Test-only sensor placeholders are linked only into those harnesses. Production builds always embed the compiled sensor. CI builds the static and dynamic executables and runs this suite. The privileged guest lab is a separate validation step.

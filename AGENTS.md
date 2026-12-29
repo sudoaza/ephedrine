@@ -10,8 +10,9 @@ Ephedrine is a self-contained C11 + eBPF Linux rootkit detection framework compi
 
 - `include/ephedrine.h` — core types (`eph_ctx_t`, `eph_report_t`, `eph_detector_t`, `eph_kallsyms_t`), raw syscall helpers, `eph_fmt()`.
 - `include/eph_events.h` — ABI shared between `src/bpf/sensor.bpf.c` and userspace (`struct eph_bpf_event`).
-- `src/main.c` — CLI entry point only (argument parsing, orchestration, exit codes `0`/`1`/`2`).
+- `src/main.c` — CLI entry point only (argument parsing, orchestration, exit codes `0`/`1`/`2`/`3`).
 - `src/core.c` — raw syscall I/O (`openat`, `getdents64`, `faccessat`, `kill`), `eph_strset_t`, built-in technique table `g_techniques[]`, `eph_ctx_init()` (loads `/proc/modules` and `/proc/kallsyms` once), detector orchestration, text/JSON report output.
+- `src/btf.c` — raw BTF variable and callback layout reader.
 - `src/kmem.c` — native `/proc/kcore`, ELF64 vmcore, and LiME (`EMiL`) memory reader + unstripped `vmlinux` symtab lookup.
 - `src/detectors/` — 5 engine modules:
   - `cross_view.c`
@@ -31,6 +32,8 @@ Ephedrine is a self-contained C11 + eBPF Linux rootkit detection framework compi
 - **Read lookups once**: shared state (`/proc/modules`, `/proc/kallsyms`) is loaded once in `eph_ctx_init()` and passed via `const eph_ctx_t *ctx`. Do not re-parse them inside detectors.
 - **Tight exemptions**: any false-positive exemption (e.g., `is_kernel_pseudo_module_sym` in `kernel_integrity.c`, `is_known_benign_preload` in `persistence.c`) must verify concrete system invariants (such as `/sys/module/<name>` absence or full install prefix) rather than trusting basenames alone.
 - **Keep `main.c` thin**: reusable logic belongs in `core.c`, `kmem.c`, or `src/detectors/`.
+
+Run `make test` for unprivileged regression coverage. `make` and `make dynamic` build the real embedded BPF sensor.
 
 ## Validation Lab Rules
 

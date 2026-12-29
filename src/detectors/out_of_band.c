@@ -2,6 +2,7 @@
 #include "ephedrine.h"
 
 #include <errno.h>
+#include <elf.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,12 @@ static int open_memory_source(const eph_ctx_t *ctx,
                 path, strerror(-rc));
         return rc;
     }
+    if (km->machine != EM_X86_64) {
+        res->status = EPH_STATUS_DEGRADED;
+        eph_fmt(res->status_note, sizeof(res->status_note), "unsupported memory architecture (x86-64 required)");
+        eph_kmem_close(km);
+        return -ENOTSUP;
+    }
     return 0;
 }
 
@@ -60,7 +67,7 @@ static int run_oob_syscall_table(const eph_ctx_t *ctx,
 
     uint64_t sct_addr = 0;
     if (!eph_kallsyms_find(&ctx->kallsyms, "sys_call_table", &sct_addr)) {
-        res->status = EPH_STATUS_OK;
+        res->status = EPH_STATUS_DEGRADED;
         eph_fmt(res->status_note, sizeof(res->status_note),
                 "sys_call_table not present in kallsyms (normal on dispatcher-only kernels >= 6.9)");
         eph_kmem_close(&km);
@@ -123,6 +130,7 @@ static int run_oob_syscall_table(const eph_ctx_t *ctx,
         }
     }
 
+    if (!checked) res->status = EPH_STATUS_DEGRADED;
     eph_fmt(res->status_note, sizeof(res->status_note),
             "verified %zu sys_call_table entries from %s (%zu hooked)",
             checked, km.path, hooked);
@@ -284,15 +292,16 @@ static int run_oob_dispatcher_prologues(const eph_ctx_t *ctx,
     (void)eph_kallsyms_find(&ctx->kallsyms, "__fentry__", &fentry_addr);
 
     size_t inspected = 0;
-    size_t vmlinux_diffs = 0;
+    size_t compared = 0, resolved = 0, failed = 0;
 
     for (size_t i = 0; g_prologue_targets[i] != NULL; i++) {
         const char *sym = g_prologue_targets[i];
         uint64_t addr = 0;
         if (!eph_kallsyms_find(&ctx->kallsyms, sym, &addr)) continue;
 
+        resolved++;
         uint8_t code[32];
-        if (eph_kmem_read_vaddr(&km, addr, code, sizeof(code)) < 0) continue;
+        if (eph_kmem_read_vaddr(&km, addr, code, sizeof(code)) < 0) { failed++; continue; }
         inspected++;
 
         inspect_x86_prologue(ctx, sym, addr, code, sizeof(code), fentry_addr, km.path, report);
@@ -314,9 +323,10 @@ static int run_oob_dispatcher_prologues(const eph_ctx_t *ctx,
             if (live_buf && disk_buf &&
                 eph_kmem_read_vaddr(&km, addr, live_buf, cmp_len) == 0 &&
                 eph_vmlinux_read_sym(ctx->vmlinux_path, sym, disk_buf, cmp_len, &disk_len) == 0) {
+                compared++;
                 size_t n = disk_len < cmp_len ? disk_len : cmp_len;
-                /* Skip standard 5-byte fentry slot (offset 0..9) when comparing */
-                size_t start_off = (n > 10 && !is_dispatcher) ? 9 : 0;
+                /* Preserve all differences as review evidence, including legitimate runtime patches. */
+                size_t start_off = 0;
                 size_t first_diff = n;
                 size_t diff_bytes = 0;
                 for (size_t k = start_off; k < n; k++) {
@@ -326,7 +336,7 @@ static int run_oob_dispatcher_prologues(const eph_ctx_t *ctx,
                     }
                 }
                 if (diff_bytes > 0) {
-                    vmlinux_diffs++;
+
                     char artifact[512];
                     char detail[512];
                     eph_fmt(artifact, sizeof(artifact),
@@ -342,23 +352,22 @@ static int run_oob_dispatcher_prologues(const eph_ctx_t *ctx,
                         "oob_dispatcher_prologues",
                         EPH_ENGINE_OUT_OF_BAND,
                         is_dispatcher ? "T3" : "T5",
-                        EPH_SEV_HIGH,
+                        EPH_SEV_MEDIUM,
                         is_dispatcher ? "x64_sys_call dispatcher bytes diverge from vmlinux"
                                       : "Kernel function text diverges from vmlinux",
                         artifact,
                         detail);
                 }
-            }
+            } else { failed++; }
             free(live_buf);
             free(disk_buf);
         }
     }
 
+    if (!inspected || failed || (ctx->vmlinux_path[0] && compared != inspected)) res->status = EPH_STATUS_DEGRADED;
     eph_fmt(res->status_note, sizeof(res->status_note),
-            "inspected %zu sensitive kernel symbols from %s%s",
-            inspected, km.path,
-            ctx->vmlinux_path[0] ? " (+ vmlinux ELF diff)" : "");
-    (void)vmlinux_diffs;
+            "resolved=%zu inspected=%zu compared=%zu failed=%zu from %s; byte differences require matching build and runtime patch verification",
+            resolved, inspected, compared, failed, km.path);
     eph_kmem_close(&km);
     return 0;
 }
@@ -366,20 +375,10 @@ static int run_oob_dispatcher_prologues(const eph_ctx_t *ctx,
 /*
  * Detector 3: VFS file_operations & /proc/net seq_operations pointer integrity (T4)
  */
-typedef struct {
-    const char *sym;
-    size_t      ptr_count;
-} ops_table_t;
-
-static const ops_table_t g_ops_tables[] = {
-    {"proc_root_operations",       32},
-    {"proc_root_inode_operations", 24},
-    {"proc_tgid_base_operations",  32},
-    {"proc_pid_operations",        32},
-    {"tcp4_seq_ops",                4},
-    {"tcp6_seq_ops",                4},
-    {"udp4_seq_ops",                4},
-    {NULL, 0}
+static const char *const g_ops_tables[] = {
+    "proc_root_operations", "proc_root_inode_operations",
+    "proc_tgid_base_operations", "proc_pid_operations",
+    "tcp4_seq_ops", "tcp6_seq_ops", "udp4_seq_ops", NULL
 };
 
 static int run_oob_vfs_ops_integrity(const eph_ctx_t *ctx,
@@ -387,67 +386,46 @@ static int run_oob_vfs_ops_integrity(const eph_ctx_t *ctx,
                                      eph_detector_result_t *res) {
     eph_kmem_t km;
     if (open_memory_source(ctx, &km, res) < 0) return 0;
-
-    size_t tables_checked = 0;
-    size_t ptrs_checked = 0;
-
-    for (size_t t = 0; g_ops_tables[t].sym != NULL; t++) {
-        uint64_t addr = 0;
-        if (!eph_kallsyms_find(&ctx->kallsyms, g_ops_tables[t].sym, &addr)) {
+    char default_btf[512];
+    eph_fmt(default_btf, sizeof(default_btf), "%s/kernel/btf/vmlinux", ctx->sys_root);
+    const char *btf = ctx->btf_path[0] ? ctx->btf_path : default_btf;
+    size_t resolved = 0, checked = 0, failed = 0, tables = 0;
+    for (size_t t = 0; g_ops_tables[t]; t++) {
+        uint64_t address = 0;
+        if (!eph_kallsyms_find(&ctx->kallsyms, g_ops_tables[t], &address)) continue;
+        resolved++;
+        size_t offsets[128], object_size = 0, count = 0;
+        if ((ctx->memdump_path[0] && !ctx->btf_path[0]) ||
+            eph_btf_callbacks(btf, g_ops_tables[t], &object_size, offsets, 128, &count) < 0) {
+            failed++;
             continue;
         }
-
-        uint64_t ptrs[32];
-        size_t n = g_ops_tables[t].ptr_count;
-        if (n > 32) n = 32;
-
-        if (eph_kmem_read_vaddr(&km, addr, ptrs, n * sizeof(uint64_t)) < 0) {
-            continue;
-        }
-        tables_checked++;
-
-        for (size_t i = 0; i < n; i++) {
-            uint64_t p = ptrs[i];
-            /* Only evaluate kernel-space function pointers (high canonical range) */
-            if (p < 0xffffffff80000000ULL) continue;
-            ptrs_checked++;
-
-            if (!in_core_text(&ctx->kallsyms, p)) {
-                uint64_t off = 0;
-                const eph_ksym_t *sym = eph_kallsyms_resolve(&ctx->kallsyms, p, &off);
-                char artifact[512];
-                char detail[512];
-                eph_fmt(artifact, sizeof(artifact),
-                        "%s[%zu] -> 0x%llx (%s%s%s%s)",
-                        g_ops_tables[t].sym, i,
-                        (unsigned long long)p,
-                        sym ? sym->name : "<unknown/hidden>",
-                        (sym && sym->module) ? " [" : "",
-                        (sym && sym->module) ? sym->module : "",
-                        (sym && sym->module) ? "]" : "");
-                eph_fmt(detail, sizeof(detail),
-                        "VFS/procfs/net operations pointer resolves outside core kernel text "
-                        "[0x%llx..0x%llx] (read from %s). Strong indicator of Suterusu/Adore-NG "
-                        "VFS or seq_ops hooking.",
-                        (unsigned long long)ctx->kallsyms.stext,
-                        (unsigned long long)ctx->kallsyms.etext,
-                        km.path);
-                eph_report_add_finding(
-                    report,
-                    "oob_vfs_ops_integrity",
-                    EPH_ENGINE_OUT_OF_BAND,
-                    "T4",
-                    EPH_SEV_CRITICAL,
-                    "Hooked VFS/proc/net operations table pointer",
-                    artifact,
-                    detail);
+        /* BTF supplies the variable type and only its actual callback fields.
+         * Never interpret padding, flags, owner/data pointers, or adjacent objects. */
+        size_t available = eph_kallsyms_func_size(&ctx->kallsyms, address, object_size);
+        if (available < object_size) { failed++; continue; }
+        tables++;
+        for (size_t i = 0; i < count; i++) {
+            uint64_t pointer = 0;
+            if (address > UINT64_MAX - offsets[i] ||
+                eph_kmem_read_vaddr(&km, address + offsets[i], &pointer, sizeof(pointer)) < 0) {
+                failed++;
+                continue;
             }
+            checked++;
+            if (!pointer || in_core_text(&ctx->kallsyms, pointer)) continue;
+            char artifact[512];
+            eph_fmt(artifact, sizeof(artifact), "%s+0x%zx -> 0x%llx",
+                    g_ops_tables[t], offsets[i], (unsigned long long)pointer);
+            eph_report_add_finding(report, "oob_vfs_ops_integrity", EPH_ENGINE_OUT_OF_BAND,
+                "T4", EPH_SEV_CRITICAL, "Kernel operations callback outside core text", artifact,
+                "Typed callback read from kernel memory using matching BTF. Verify callback ownership and acquisition provenance.");
         }
     }
-
+    if (!tables || !checked || failed) res->status = EPH_STATUS_DEGRADED;
     eph_fmt(res->status_note, sizeof(res->status_note),
-            "verified %zu pointers across %zu kernel ops tables from %s",
-            ptrs_checked, tables_checked, km.path);
+            "resolved=%zu tables=%zu callbacks=%zu failed=%zu (matching BTF variable types required)",
+            resolved, tables, checked, failed);
     eph_kmem_close(&km);
     return 0;
 }

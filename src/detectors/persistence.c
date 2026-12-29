@@ -135,7 +135,8 @@ static int run_ld_preload(const eph_ctx_t *ctx,
         snprintf(env_path, sizeof(env_path), "%s/%s/environ", ctx->proc_root, pid_str);
         char *ebuf = NULL;
         size_t elen = 0;
-        if (eph_raw_read_file(env_path, &ebuf, &elen) == 0 && ebuf) {
+        int env_rc = eph_raw_read_file(env_path, &ebuf, &elen);
+        if (env_rc == 0 && ebuf) {
             scanned_env++;
             size_t off = 0;
             while (off < elen) {
@@ -172,16 +173,17 @@ static int run_ld_preload(const eph_ctx_t *ctx,
                 off += kvlen + 1;
             }
             free(ebuf);
-        } else {
+        } else if (env_rc != -ENOENT && env_rc != -ESRCH) {
             unreadable_env++;
         }
 
         /* Check maps for shared objects loaded from /tmp, /dev/shm, /var/tmp, or hidden .so */
-        if (map_findings >= 25) continue;
+        if (map_findings >= 25) { res->status = EPH_STATUS_DEGRADED; continue; }
         char maps_path[512];
         snprintf(maps_path, sizeof(maps_path), "%s/%s/maps", ctx->proc_root, pid_str);
         char *mbuf = NULL;
-        if (eph_raw_read_file(maps_path, &mbuf, NULL) == 0 && mbuf) {
+        int maps_rc = eph_raw_read_file(maps_path, &mbuf, NULL);
+        if (maps_rc == 0 && mbuf) {
             eph_strset_t seen_paths;
             eph_strset_init(&seen_paths);
             char *saveptr = NULL;
@@ -210,13 +212,13 @@ static int run_ld_preload(const eph_ctx_t *ctx,
             }
             eph_strset_free(&seen_paths);
             free(mbuf);
-        }
+        } else if (maps_rc != -ENOENT && maps_rc != -ESRCH) { unreadable_env++; }
     }
 
-    if (!ctx->is_root && unreadable_env > 0) {
+    if (unreadable_env > 0 || res->status == EPH_STATUS_DEGRADED) {
         res->status = EPH_STATUS_DEGRADED;
         eph_fmt(res->status_note, sizeof(res->status_note),
-                "checked %s; scanned %zu PIDs (%zu unreadable without root)",
+                "checked %s; scanned %zu PIDs (%zu read failures; mapping output may be limited)",
                 preload_path, scanned_env, unreadable_env);
     } else {
         eph_fmt(res->status_note, sizeof(res->status_note),

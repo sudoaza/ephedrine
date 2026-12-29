@@ -2,10 +2,12 @@ CC      ?= gcc
 CLANG   ?= clang
 ARCH    := $(shell uname -m | sed 's/x86_64/x86/; s/aarch64/arm64/')
 
+BUILD_FLAGS ?= -DEPH_STATIC_BUILD
+LINK_FLAGS ?= -static
 CFLAGS     := -std=gnu11 -O2 -g -Wall -Wextra -Werror -Iinclude
-BPF_CFLAGS := -O2 -g -target bpf -D__TARGET_ARCH_$(ARCH) -Iinclude -Wall -Wextra -Werror
+BPF_CFLAGS := -O2 -g -target bpf -D__TARGET_ARCH_$(ARCH) -Iinclude -I/usr/include/$(shell $(CC) -dumpmachine) $(BPF_CPPFLAGS) -Wall -Wextra -Werror
 
-BUILD_DIR := build
+BUILD_DIR ?= build
 TARGET    := $(BUILD_DIR)/ephedrine
 BPF_OBJ   := $(BUILD_DIR)/sensor.bpf.o
 
@@ -13,6 +15,7 @@ SRCS := \
 	src/main.c \
 	src/core.c \
 	src/kmem.c \
+	src/btf.c \
 	src/detectors/cross_view.c \
 	src/detectors/kernel_integrity.c \
 	src/detectors/persistence.c \
@@ -32,9 +35,8 @@ LAB_LOG    ?= lab/results/latest.raw.log
 all: $(TARGET)
 
 # Fallback for environments without static libc.a
-dynamic: $(OBJS)
-	@mkdir -p $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $(TARGET) $^
+dynamic:
+	$(MAKE) BUILD_DIR=build/dynamic LINK_FLAGS= BUILD_FLAGS= build/dynamic/ephedrine
 
 $(BPF_OBJ): src/bpf/sensor.bpf.c include/eph_events.h
 	@mkdir -p $(dir $@)
@@ -42,15 +44,15 @@ $(BPF_OBJ): src/bpf/sensor.bpf.c include/eph_events.h
 
 $(BUILD_DIR)/embed_bpf.o: src/bpf/embed_bpf.S $(BPF_OBJ)
 	@mkdir -p $(dir $@)
-	$(CC) -c -o $@ $<
+	$(CC) '-DEPH_BPF_OBJECT="$(BPF_OBJ)"' -c -o $@ $<
 
 $(BUILD_DIR)/%.o: src/%.c include/ephedrine.h include/eph_events.h
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CFLAGS) $(BUILD_FLAGS) -c -o $@ $<
 
 $(TARGET): $(OBJS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -static -o $@ $^
+	$(CC) $(CFLAGS) $(LINK_FLAGS) -o $@ $^
 
 clean:
 	rm -rf $(BUILD_DIR)
@@ -64,4 +66,8 @@ lab: $(TARGET)
 		-kernel $(LAB_KERNEL) \
 		-append "console=ttyS0 root=/dev/vda rw init=/init panic=-1 loglevel=4" \
 		-drive file=lab/rootfs.ext4,format=raw,if=virtio > $(LAB_LOG) 2>&1
-	@grep -E 'VERIFY|ASSERT|SUMMARY' $(LAB_LOG)
+	python3 lab/validate.py $(LAB_LOG)
+
+.PHONY: test
+test:
+	python3 tests/test_regressions.py

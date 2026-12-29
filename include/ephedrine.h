@@ -107,6 +107,7 @@ typedef struct {
     char            path[512];
     eph_kmem_seg_t *segs;
     size_t          seg_count;
+    uint16_t        machine;
     uint64_t        phys_text_delta; /* vaddr - paddr for LiME dumps when resolved */
     bool            has_phys_delta;
 } eph_kmem_t;
@@ -119,6 +120,11 @@ int  eph_vmlinux_read_sym(const char *vmlinux_path,
                           uint8_t *out_buf,
                           size_t max_len,
                           size_t *out_len);
+
+/* Typed callback offsets resolved from a BTF variable's actual structure. */
+int eph_btf_callbacks(const char *path, const char *variable,
+                      size_t *object_size, size_t *offsets, size_t capacity,
+                      size_t *count);
 
 /* --- Findings and report --- */
 
@@ -148,6 +154,7 @@ typedef struct {
     eph_detector_result_t *results;
     size_t                 result_count;
     size_t                 result_cap;
+    bool                   storage_error;
 } eph_report_t;
 
 void eph_report_init(eph_report_t *report);
@@ -172,6 +179,7 @@ typedef struct {
     char bpf_obj_path[256];   /* Optional override; empty uses embedded BPF object */
     char memdump_path[256];   /* Optional ELF64/LiME dump; empty uses /proc/kcore */
     char kallsyms_path[256];  /* Optional kallsyms file; empty uses /proc/kallsyms */
+    char btf_path[256];       /* Matching raw kernel BTF for typed callback reads */
     char vmlinux_path[256];   /* Optional unstripped vmlinux ELF for exact text diff */
 
     /* Runtime flags */
@@ -222,6 +230,10 @@ int         eph_engine_from_name(const char *name);
 const char *eph_severity_name(eph_severity_t sev);
 const char *eph_status_name(eph_run_status_t st);
 
+int  eph_validate_selection(eph_ctx_t *ctx, bool watch_mode);
+bool eph_report_complete(const eph_report_t *report);
+int  eph_report_exit_code(const eph_report_t *report);
+void eph_json_string(const char *s, size_t max_len);
 void eph_run_detectors(const eph_ctx_t *ctx, eph_report_t *report);
 void eph_list_detectors(void);
 void eph_list_techniques(void);

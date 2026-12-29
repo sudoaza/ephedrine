@@ -4,6 +4,7 @@
 
 #include <elf.h>
 #include <errno.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
 #include <linux/perf_event.h>
@@ -35,7 +36,7 @@ static int run_kthread_lineage(const eph_ctx_t *ctx,
         return -EIO;
     }
 
-    size_t checked = 0;
+    size_t checked = 0, unreadable_status = 0;
     for (size_t i = 0; i < proc_entries.count; i++) {
         const char *pid_str = proc_entries.items[i];
         if (!eph_is_numeric(pid_str)) continue;
@@ -44,7 +45,11 @@ static int run_kthread_lineage(const eph_ctx_t *ctx,
         char status_path[512];
         snprintf(status_path, sizeof(status_path), "%s/%s/status", ctx->proc_root, pid_str);
         char *sbuf = NULL;
-        if (eph_raw_read_file(status_path, &sbuf, NULL) < 0 || !sbuf) continue;
+        int status_rc = eph_raw_read_file(status_path, &sbuf, NULL);
+        if (status_rc < 0 || !sbuf) {
+            if (status_rc != -ENOENT && status_rc != -ESRCH) unreadable_status++;
+            continue;
+        }
 
         long ppid = -1;
         bool has_vmsize = false;
@@ -97,8 +102,9 @@ static int run_kthread_lineage(const eph_ctx_t *ctx,
         }
     }
 
+    if (unreadable_status) res->status = EPH_STATUS_DEGRADED;
     eph_fmt(res->status_note, sizeof(res->status_note),
-            "inspected lineage for %zu processes", checked);
+            "inspected lineage for %zu processes (%zu status reads failed)", checked, unreadable_status);
     eph_strset_free(&proc_entries);
     return 0;
 }
@@ -299,7 +305,7 @@ static int run_audit_iouring_dmesg(const eph_ctx_t *ctx,
     size_t rings = check_iouring_fds(ctx, report, &unreadable_fds);
     bool kmsg_ok = check_kmsg_indicators(report);
 
-    if (!kmsg_ok || (!ctx->is_root && unreadable_fds > 0)) {
+    if (!kmsg_ok || unreadable_fds > 0) {
         res->status = EPH_STATUS_DEGRADED;
         eph_fmt(res->status_note, sizeof(res->status_note),
                 "io_uring rings=%zu (%zu PIDs unreadable); /dev/kmsg %s",
@@ -362,12 +368,12 @@ static void handle_bpf_event(const eph_ctx_t *ctx, const struct eph_bpf_event *e
 
     if (ctx->json_output) {
         printf("{\"ts_ns\": %llu, \"severity\": \"%s\", \"technique\": \"%s\", "
-               "\"event\": \"%s\", \"pid\": %u, \"uid\": %u, \"comm\": \"%s\", "
-               "\"arg0\": %d, \"arg1\": %d}\n",
-               (unsigned long long)e->ts_ns, sev, tech, kind,
-               e->tgid, e->uid, e->comm, e->arg0, e->arg1);
+               "\"event\": \"%s\", \"pid\": %u, \"uid\": %u, \"comm\": ",
+               (unsigned long long)e->ts_ns, sev, tech, kind, e->tgid, e->uid);
+        eph_json_string(e->comm, sizeof(e->comm));
+        printf(", \"arg0\": %d, \"arg1\": %d, \"phase\": \"attempt\"}\n", e->arg0, e->arg1);
     } else {
-        printf("[%s] (%s) %-14s pid=%-6u uid=%-5u comm=%-16s arg0=%d arg1=%d\n",
+        printf("[%s] (%s) %-14s pid=%-6u uid=%-5u comm=%-16.16s arg0=%d arg1=%d\n",
                sev, tech, kind, e->tgid, e->uid, e->comm, e->arg0, e->arg1);
     }
     fflush(stdout);
@@ -388,7 +394,7 @@ static int read_tracepoint_id(const eph_ctx_t *ctx, const char *tp_subpath) {
     return -ENOENT;
 }
 
-static int attach_tracepoint_prog(const eph_ctx_t *ctx, const char *tp_subpath, int prog_fd) {
+static int attach_tracepoint_prog(const eph_ctx_t *ctx, const char *tp_subpath, int prog_fd, int cpu) {
     int tp_id = read_tracepoint_id(ctx, tp_subpath);
     if (tp_id < 0) return tp_id;
 
@@ -400,7 +406,7 @@ static int attach_tracepoint_prog(const eph_ctx_t *ctx, const char *tp_subpath, 
     pe.sample_period = 1;
     pe.wakeup_events = 1;
 
-    int pfd = (int)syscall(SYS_perf_event_open, &pe, -1, 0, -1, PERF_FLAG_FD_CLOEXEC);
+    int pfd = (int)syscall(SYS_perf_event_open, &pe, -1, cpu, -1, PERF_FLAG_FD_CLOEXEC);
     if (pfd < 0) return -errno;
 
     if (ioctl(pfd, PERF_EVENT_IOC_SET_BPF, prog_fd) < 0 ||
@@ -412,16 +418,81 @@ static int attach_tracepoint_prog(const eph_ctx_t *ctx, const char *tp_subpath, 
     return pfd;
 }
 
+static int online_cpus(const eph_ctx_t *ctx, int **out) {
+    char path[512], *text = NULL;
+    eph_fmt(path, sizeof(path), "%s/devices/system/cpu/online", ctx->sys_root);
+    int rc = eph_raw_read_file(path, &text, NULL);
+    if (rc < 0) return rc;
+    int *ids = malloc(65536 * sizeof(*ids));
+    if (!ids) { free(text); return -ENOMEM; }
+    char *p = text;
+    size_t count = 0;
+    while (*p && !isspace((unsigned char)*p)) {
+        char *end;
+        errno = 0;
+        long first = strtol(p, &end, 10), last = first;
+        if (errno || end == p || first < 0 || first > 65535) goto invalid;
+        p = end;
+        if (*p == '-') {
+            p++;
+            errno = 0;
+            last = strtol(p, &end, 10);
+            if (errno || end == p || last < first || last > 65535) goto invalid;
+            p = end;
+        }
+        if (count && first <= ids[count - 1]) goto invalid;
+        for (long cpu = first; cpu <= last; cpu++) ids[count++] = (int)cpu;
+        if (*p == ',') { p++; if (!*p || isspace((unsigned char)*p)) goto invalid; }
+        else if (*p && !isspace((unsigned char)*p)) goto invalid;
+    }
+    while (isspace((unsigned char)*p)) p++;
+    if (*p || !count) goto invalid;
+    free(text);
+    *out = ids;
+    return (int)count;
+invalid:
+    free(ids);
+    free(text);
+    return -EINVAL;
+}
+
+static int consume_events(const eph_ctx_t *ctx, unsigned long *cons_pos,
+                          const unsigned long *prod_pos, const uint8_t *ring_data,
+                          size_t ring_size) {
+    unsigned long cons = __atomic_load_n(cons_pos, __ATOMIC_ACQUIRE);
+    unsigned long prod = __atomic_load_n(prod_pos, __ATOMIC_ACQUIRE);
+    if (prod - cons > ring_size) return -EIO;
+    while (cons != prod) {
+        const uint32_t *hdr = (const uint32_t *)(ring_data + (cons & (ring_size - 1)));
+        uint32_t len = __atomic_load_n(hdr, __ATOMIC_ACQUIRE);
+        if (len & BPF_RINGBUF_BUSY_BIT) break;
+        uint32_t payload = len & ~(BPF_RINGBUF_BUSY_BIT | BPF_RINGBUF_DISCARD_BIT);
+        uint64_t size = ((uint64_t)BPF_RINGBUF_HDR_SZ + payload + 7ULL) & ~7ULL;
+        if (size > ring_size || size > prod - cons) return -EIO;
+        if (!(len & BPF_RINGBUF_DISCARD_BIT)) {
+            if (payload != sizeof(struct eph_bpf_event)) return -EIO;
+            const struct eph_bpf_event *event = (const struct eph_bpf_event *)
+                (ring_data + (cons & (ring_size - 1)) + BPF_RINGBUF_HDR_SZ);
+            handle_bpf_event(ctx, event);
+        }
+        cons += (unsigned long)size;
+        __atomic_store_n(cons_pos, cons, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
 int eph_watch_bpf_sensor(const eph_ctx_t *ctx) {
     const uint8_t *elf = eph_sensor_bpf_start;
     size_t elf_sz = (size_t)(eph_sensor_bpf_end - eph_sensor_bpf_start);
     char *file_buf = NULL;
 
     if (ctx->bpf_obj_path[0] != '\0') {
-        if (eph_raw_read_file(ctx->bpf_obj_path, &file_buf, &elf_sz) < 0 || !file_buf) {
+        int rc = eph_raw_read_file(ctx->bpf_obj_path, &file_buf, &elf_sz);
+        if (rc < 0 || !file_buf) {
+            int error = rc < 0 ? rc : -EINVAL;
             fprintf(stderr, "Failed to read eBPF object '%s': %s\n",
-                    ctx->bpf_obj_path, strerror(errno));
-            return -errno;
+                    ctx->bpf_obj_path, strerror(-error));
+            return error;
         }
         elf = (const uint8_t *)file_buf;
     }
@@ -434,8 +505,10 @@ int eph_watch_bpf_sensor(const eph_ctx_t *ctx) {
 
     const Elf64_Ehdr *ehdr = (const Elf64_Ehdr *)elf;
     if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
-        ehdr->e_shoff + (size_t)ehdr->e_shnum * sizeof(Elf64_Shdr) > elf_sz ||
+        ehdr->e_ident[EI_CLASS] != ELFCLASS64 || ehdr->e_ident[EI_DATA] != ELFDATA2LSB ||
+        ehdr->e_machine != EM_BPF || ehdr->e_shentsize != sizeof(Elf64_Shdr) ||
+        ehdr->e_shoff > elf_sz || (ehdr->e_shoff & 7) ||
+        (size_t)ehdr->e_shnum * sizeof(Elf64_Shdr) > elf_sz - ehdr->e_shoff ||
         ehdr->e_shstrndx >= ehdr->e_shnum) {
         free(file_buf);
         fprintf(stderr, "Corrupt eBPF ELF headers.\n");
@@ -443,7 +516,13 @@ int eph_watch_bpf_sensor(const eph_ctx_t *ctx) {
     }
 
     const Elf64_Shdr *shdrs = (const Elf64_Shdr *)(elf + ehdr->e_shoff);
+    for (size_t i = 0; i < ehdr->e_shnum; i++) {
+        if (shdrs[i].sh_type != SHT_NOBITS && (shdrs[i].sh_offset > elf_sz ||
+            shdrs[i].sh_size > elf_sz - shdrs[i].sh_offset)) { free(file_buf); return -EINVAL; }
+        if ((shdrs[i].sh_offset & 7) && (shdrs[i].sh_type == SHT_SYMTAB || shdrs[i].sh_type == SHT_REL)) { free(file_buf); return -EINVAL; }
+    }
     const Elf64_Shdr *shstr_sh = &shdrs[ehdr->e_shstrndx];
+    if (shstr_sh->sh_type != SHT_STRTAB) { free(file_buf); return -EINVAL; }
     const char *shstrtab = (const char *)(elf + shstr_sh->sh_offset);
 
     /* Locate symtab + strtab for verifying map relocations */
@@ -453,6 +532,8 @@ int eph_watch_bpf_sensor(const eph_ctx_t *ctx) {
     size_t strtab_sz = 0;
     for (uint16_t i = 0; i < ehdr->e_shnum; i++) {
         if (shdrs[i].sh_type == SHT_SYMTAB && shdrs[i].sh_link < ehdr->e_shnum) {
+            if (shdrs[i].sh_entsize != sizeof(Elf64_Sym) || shdrs[i].sh_size % sizeof(Elf64_Sym)) { free(file_buf); return -EINVAL; }
+            if (shdrs[shdrs[i].sh_link].sh_type != SHT_STRTAB) { free(file_buf); return -EINVAL; }
             symtab = (const Elf64_Sym *)(elf + shdrs[i].sh_offset);
             sym_count = shdrs[i].sh_size / sizeof(Elf64_Sym);
             strtab = (const char *)(elf + shdrs[shdrs[i].sh_link].sh_offset);
@@ -460,6 +541,15 @@ int eph_watch_bpf_sensor(const eph_ctx_t *ctx) {
             break;
         }
     }
+
+    int *cpu_ids = NULL;
+    int cpus = online_cpus(ctx, &cpu_ids);
+    if (cpus < 0) { free(file_buf); return cpus; }
+    int *perf_fds = calloc((size_t)cpus * 16, sizeof(*perf_fds));
+    if (!perf_fds) { free(file_buf); free(cpu_ids); return -ENOMEM; }
+    size_t perf_count = 0;
+    bool incomplete = false;
+    size_t expected = 0;
 
     /* 1. Create the 256 KiB BPF ringbuf map */
     const size_t ring_size = 256u * 1024u;
@@ -473,51 +563,74 @@ int eph_watch_bpf_sensor(const eph_ctx_t *ctx) {
     if (map_fd < 0) {
         int err = -errno;
         free(file_buf);
+        free(perf_fds);
+        free(cpu_ids);
         fprintf(stderr, "Failed to create BPF ringbuf map (need root/CAP_BPF): %s\n",
                 strerror(errno));
         return err;
     }
 
+    union bpf_attr loss_attr;
+    memset(&loss_attr, 0, sizeof(loss_attr));
+    loss_attr.map_type = BPF_MAP_TYPE_ARRAY;
+    loss_attr.key_size = sizeof(uint32_t);
+    loss_attr.value_size = sizeof(uint64_t);
+    loss_attr.max_entries = 1;
+    int loss_fd = sys_bpf(BPF_MAP_CREATE, &loss_attr, sizeof(loss_attr));
+    if (loss_fd < 0) {
+        int error = errno;
+        free(file_buf);
+        free(perf_fds);
+        free(cpu_ids);
+        close(map_fd);
+        return -error;
+    }
+
     /* 2. Load and attach every SEC("tp/...") tracepoint program from the embedded ELF */
     int prog_fds[16];
-    int perf_fds[16];
+
     size_t attached = 0;
 
-    for (uint16_t i = 0; i < ehdr->e_shnum && attached < 16; i++) {
+    for (uint16_t i = 0; i < ehdr->e_shnum; i++) {
         if (shdrs[i].sh_type != SHT_PROGBITS || !(shdrs[i].sh_flags & SHF_EXECINSTR)) continue;
-        if (shdrs[i].sh_name >= shstr_sh->sh_size) continue;
+        if (shdrs[i].sh_name >= shstr_sh->sh_size) { incomplete = true; continue; }
         const char *sec_name = shstrtab + shdrs[i].sh_name;
+        if (!memchr(sec_name, 0, shstr_sh->sh_size - shdrs[i].sh_name)) { incomplete = true; continue; }
         if (strncmp(sec_name, "tp/", 3) != 0) continue;
 
+        expected++;
+        if (attached == 16) { incomplete = true; continue; }
         size_t code_sz = shdrs[i].sh_size;
         if (code_sz == 0 || (code_sz % sizeof(struct bpf_insn)) != 0 ||
             shdrs[i].sh_offset + code_sz > elf_sz) {
+            incomplete = true;
             continue;
         }
 
         struct bpf_insn *insns = malloc(code_sz);
-        if (!insns) continue;
+        if (!insns) { incomplete = true; continue; }
         memcpy(insns, elf + shdrs[i].sh_offset, code_sz);
         size_t insn_cnt = code_sz / sizeof(struct bpf_insn);
 
         /* Apply SHT_REL map FD relocations targeting this program section */
         for (uint16_t r = 0; r < ehdr->e_shnum; r++) {
             if (shdrs[r].sh_type != SHT_REL || shdrs[r].sh_info != i) continue;
+            if (shdrs[r].sh_entsize != sizeof(Elf64_Rel) || shdrs[r].sh_size % sizeof(Elf64_Rel)) { incomplete = true; continue; }
             const Elf64_Rel *rels = (const Elf64_Rel *)(elf + shdrs[r].sh_offset);
             size_t rel_cnt = shdrs[r].sh_size / sizeof(Elf64_Rel);
             for (size_t k = 0; k < rel_cnt; k++) {
                 size_t insn_idx = rels[k].r_offset / sizeof(struct bpf_insn);
                 uint32_t sym_idx = (uint32_t)ELF64_R_SYM(rels[k].r_info);
-                if (insn_idx >= insn_cnt) continue;
+                if (ELF64_R_TYPE(rels[k].r_info) != R_BPF_64_64 || insn_idx + 1 >= insn_cnt || rels[k].r_offset % sizeof(struct bpf_insn)) { incomplete = true; continue; }
                 if (insns[insn_idx].code == (BPF_LD | BPF_DW | BPF_IMM)) {
                     const char *sname = (symtab && strtab && sym_idx < sym_count &&
                                          symtab[sym_idx].st_name < strtab_sz)
                                         ? (strtab + symtab[sym_idx].st_name) : "";
-                    if (sname[0] == '\0' || strcmp(sname, "eph_events") == 0) {
+                    if (sname[0] && memchr(sname, 0, strtab_sz - (size_t)(sname - strtab)) && (strcmp(sname, "eph_events") == 0 || strcmp(sname, "eph_lost") == 0)) {
                         insns[insn_idx].src_reg = BPF_PSEUDO_MAP_FD;
-                        insns[insn_idx].imm = map_fd;
-                    }
-                }
+                        insns[insn_idx].imm = strcmp(sname, "eph_lost") == 0 ? loss_fd : map_fd;
+                    } else { incomplete = true; }
+                } else { incomplete = true; }
             }
         }
 
@@ -541,30 +654,39 @@ int eph_watch_bpf_sensor(const eph_ctx_t *ctx) {
         if (pfd < 0) {
             fprintf(stderr, "Warning: failed to load BPF section '%s': %s\n",
                     sec_name, strerror(errno));
+            incomplete = true;
             if (ctx->debug && verifier_log[0]) {
                 fprintf(stderr, "%s\n", verifier_log);
             }
             continue;
         }
 
-        int efd = attach_tracepoint_prog(ctx, sec_name + 3, pfd);
-        if (efd < 0) {
-            fprintf(stderr, "Warning: failed to attach tracepoint '%s': %s\n",
-                    sec_name + 3, strerror(-efd));
-            close(pfd);
-            continue;
+        size_t before = perf_count;
+        for (int index = 0; index < cpus; index++) {
+            int cpu = cpu_ids[index];
+            int efd = attach_tracepoint_prog(ctx, sec_name + 3, pfd, cpu);
+            if (efd < 0) {
+                fprintf(stderr, "Cannot attach %s on CPU %d: %s\n", sec_name + 3, cpu, strerror(-efd));
+                incomplete = true;
+                continue;
+            }
+            perf_fds[perf_count++] = efd;
         }
-
+        if (perf_count == before) { close(pfd); incomplete = true; continue; }
         prog_fds[attached] = pfd;
-        perf_fds[attached] = efd;
         attached++;
     }
 
     free(file_buf);
 
-    if (attached == 0) {
-        fprintf(stderr, "No eBPF tracepoints could be attached.\n");
+    if (attached == 0 || attached != expected || incomplete) {
+        fprintf(stderr, "eBPF attachment incomplete (%zu/%zu tracepoints).\n", attached, expected);
+        for (size_t i = 0; i < perf_count; i++) close(perf_fds[i]);
+        for (size_t i = 0; i < attached; i++) close(prog_fds[i]);
+        free(perf_fds);
+        free(cpu_ids);
         close(map_fd);
+        close(loss_fd);
         return -EIO;
     }
 
@@ -576,21 +698,22 @@ int eph_watch_bpf_sensor(const eph_ctx_t *ctx) {
     size_t prod_map_sz = page_sz + 2u * ring_size;
     void *prod_map = mmap(NULL, prod_map_sz, PROT_READ, MAP_SHARED, map_fd, (off_t)page_sz);
     if (cons_map == MAP_FAILED || prod_map == MAP_FAILED) {
-        fprintf(stderr, "Failed to mmap BPF ringbuf: %s\n", strerror(errno));
+        int error = errno;
+        fprintf(stderr, "Failed to mmap BPF ringbuf: %s\n", strerror(error));
         if (cons_map != MAP_FAILED) munmap(cons_map, page_sz);
         if (prod_map != MAP_FAILED) munmap(prod_map, prod_map_sz);
-        for (size_t i = 0; i < attached; i++) {
-            close(perf_fds[i]);
-            close(prog_fds[i]);
-        }
+        for (size_t i = 0; i < perf_count; i++) close(perf_fds[i]);
+        for (size_t i = 0; i < attached; i++) close(prog_fds[i]);
+        free(perf_fds);
+        free(cpu_ids);
         close(map_fd);
-        return -errno;
+        close(loss_fd);
+        return -error;
     }
 
     unsigned long *cons_pos = (unsigned long *)cons_map;
     const unsigned long *prod_pos = (const unsigned long *)prod_map;
     const uint8_t *ring_data = (const uint8_t *)prod_map + page_sz;
-    const uint64_t mask = ring_size - 1;
 
     g_watch_stop = 0;
     signal(SIGINT, handle_watch_sig);
@@ -600,47 +723,59 @@ int eph_watch_bpf_sensor(const eph_ctx_t *ctx) {
             attached,
             ctx->watch_seconds > 0 ? " (timed)" : " (Ctrl-C to stop)");
 
-    time_t start = time(NULL);
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int result = 0;
     while (!g_watch_stop) {
         struct pollfd pfd = { .fd = map_fd, .events = POLLIN };
         int prc = poll(&pfd, 1, 250);
         if (prc < 0 && errno != EINTR) {
             fprintf(stderr, "poll error: %s\n", strerror(errno));
+            result = -errno;
             break;
         }
 
-        unsigned long cons = *cons_pos;
-        unsigned long prod = __atomic_load_n(prod_pos, __ATOMIC_ACQUIRE);
-        while (cons < prod) {
-            const uint32_t *hdr = (const uint32_t *)(ring_data + (cons & mask));
-            uint32_t len = __atomic_load_n(hdr, __ATOMIC_ACQUIRE);
-            if (len & BPF_RINGBUF_BUSY_BIT) {
-                break;
-            }
-            uint32_t payload_len = len & ~(BPF_RINGBUF_BUSY_BIT | BPF_RINGBUF_DISCARD_BIT);
-            if (!(len & BPF_RINGBUF_DISCARD_BIT) && payload_len >= sizeof(struct eph_bpf_event)) {
-                const struct eph_bpf_event *ev =
-                    (const struct eph_bpf_event *)(ring_data + (cons & mask) + BPF_RINGBUF_HDR_SZ);
-                handle_bpf_event(ctx, ev);
-            }
-            uint64_t rec_sz = ((uint64_t)BPF_RINGBUF_HDR_SZ + payload_len + 7ULL) & ~7ULL;
-            cons += (unsigned long)rec_sz;
-            __atomic_store_n(cons_pos, cons, __ATOMIC_RELEASE);
-        }
+        if (consume_events(ctx, cons_pos, prod_pos, ring_data, ring_size) < 0) { result = -EIO; break; }
 
-        if (ctx->watch_seconds > 0 && (time(NULL) - start) >= ctx->watch_seconds) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t elapsed_ns = (int64_t)(now.tv_sec - start.tv_sec) * 1000000000LL + now.tv_nsec - start.tv_nsec;
+        if (ctx->watch_seconds > 0 && elapsed_ns >= (int64_t)ctx->watch_seconds * 1000000000LL) {
             break;
         }
     }
 
+    for (size_t i = 0; i < perf_count; i++) close(perf_fds[i]);
+    if (consume_events(ctx, cons_pos, prod_pos, ring_data, ring_size) < 0) result = -EIO;
+    uint64_t pending = __atomic_load_n(prod_pos, __ATOMIC_ACQUIRE) - __atomic_load_n(cons_pos, __ATOMIC_ACQUIRE);
+    int *final_ids = NULL;
+    int final_count = online_cpus(ctx, &final_ids);
+    if (final_count != cpus || (final_count > 0 && memcmp(cpu_ids, final_ids, (size_t)cpus * sizeof(*cpu_ids)))) result = -EAGAIN;
+    free(final_ids);
+    uint32_t key = 0;
+    uint64_t lost = 0;
+    union bpf_attr lookup;
+    memset(&lookup, 0, sizeof(lookup));
+    lookup.map_fd = (uint32_t)loss_fd;
+    lookup.key = (uint64_t)(uintptr_t)&key;
+    lookup.value = (uint64_t)(uintptr_t)&lost;
+    if (sys_bpf(BPF_MAP_LOOKUP_ELEM, &lookup, sizeof(lookup)) < 0) result = -errno;
+    if (lost || pending) result = -ENOBUFS;
+    if (ctx->json_output) {
+        printf("{\"event\": \"SENSOR_SUMMARY\", \"complete\": %s, \"lost_events\": %llu, \"pending_bytes\": %llu, \"attached\": %zu, \"expected\": %zu, \"cpu_attachments\": %zu}\n",
+               result ? "false" : "true", (unsigned long long)lost, (unsigned long long)pending,
+               attached, expected, perf_count);
+    } else {
+        fprintf(stderr, "Sensor complete=%s lost=%llu pending_bytes=%llu\n", result ? "no" : "yes", (unsigned long long)lost, (unsigned long long)pending);
+    }
     munmap(prod_map, prod_map_sz);
     munmap(cons_map, page_sz);
-    for (size_t i = 0; i < attached; i++) {
-        close(perf_fds[i]);
-        close(prog_fds[i]);
-    }
+    for (size_t i = 0; i < attached; i++) close(prog_fds[i]);
+    free(perf_fds);
+    free(cpu_ids);
     close(map_fd);
-    return 0;
+    close(loss_fd);
+    return result;
 }
 
 static const eph_detector_t g_behavioral_detectors[] = {

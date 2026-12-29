@@ -44,9 +44,19 @@ struct {
     __uint(max_entries, 256 * 1024);
 } eph_events SEC(".maps");
 
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, eph_u32);
+    __type(value, eph_u64);
+} eph_lost SEC(".maps");
+
 static __always_inline void emit_event(eph_u32 type, eph_s32 arg0, eph_s32 arg1) {
     struct eph_bpf_event *e = bpf_ringbuf_reserve(&eph_events, sizeof(*e), 0);
     if (!e) {
+        eph_u32 key = 0;
+        eph_u64 *lost = bpf_map_lookup_elem(&eph_lost, &key);
+        if (lost) __sync_fetch_and_add(lost, 1);
         return;
     }
     eph_u64 pid_tgid = bpf_get_current_pid_tgid();
