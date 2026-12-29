@@ -19,3 +19,6 @@ lab/testmod/.tmp_versions/
 
 # Python validation caches
 __pycache__/
+
+# Local native transport build
+.deps/

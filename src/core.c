@@ -374,6 +374,28 @@ static int load_proc_modules(eph_ctx_t *ctx) {
 
 /* --- Context lifecycle --- */
 
+enum { EVIDENCE_RECEIPT = 1, EVIDENCE_QUOTE = 2, EVIDENCE_KEYLIME = 4 };
+
+static unsigned evidence_inputs(const eph_ctx_t *ctx) {
+    unsigned modes = 0;
+    if (ctx->evidence_path[0] || ctx->evidence_signature_path[0] || ctx->evidence_key_path[0] ||
+        ctx->expected_nonce[0] || ctx->expected_device[0] || ctx->expected_policy[0] || ctx->evidence_artifact_path[0]) modes |= EVIDENCE_RECEIPT;
+    if (ctx->tpm_quote_path[0] || ctx->tpm_signature_path[0] || ctx->tpm_ak_path[0] ||
+        ctx->tpm_pcrs_path[0] || ctx->tpm_policy_path[0] || ctx->tpm_nonce[0]) modes |= EVIDENCE_QUOTE;
+    if (ctx->keylime_requested || ctx->keylime_url[0] || ctx->keylime_agent_id[0] || ctx->keylime_ca_path[0] ||
+        ctx->keylime_client_cert_path[0] || ctx->keylime_client_key_path[0] || ctx->keylime_policy_digest[0]) modes |= EVIDENCE_KEYLIME;
+    return modes;
+}
+
+static unsigned evidence_metadata_mode(const eph_ctx_t *ctx) {
+    unsigned modes = evidence_inputs(ctx);
+    if (modes) return modes;
+    if (!strcmp(ctx->detector_filter, "ev_tpm_quote")) return EVIDENCE_QUOTE;
+    if (!strcmp(ctx->detector_filter, "ev_keylime_live")) return EVIDENCE_KEYLIME;
+    if (!strcmp(ctx->detector_filter, "ev_signed_receipt")) return EVIDENCE_RECEIPT;
+    return 0;
+}
+
 void eph_ctx_defaults(eph_ctx_t *ctx) {
     memset(ctx, 0, sizeof(*ctx));
     snprintf(ctx->proc_root, sizeof(ctx->proc_root), "/proc");
@@ -381,6 +403,8 @@ void eph_ctx_defaults(eph_ctx_t *ctx) {
     snprintf(ctx->etc_root, sizeof(ctx->etc_root), "/etc");
     ctx->engine_filter = -1;
     ctx->evidence_max_age = 300;
+    ctx->keylime_max_age = 300;
+    eph_fmt(ctx->keylime_api_version, sizeof(ctx->keylime_api_version), "2.4");
     eph_fmt(ctx->filesystem_root, sizeof(ctx->filesystem_root), "/");
 }
 
@@ -397,8 +421,13 @@ int eph_ctx_init(eph_ctx_t *ctx) {
         return eph_kallsyms_load(&ctx->kallsyms, ctx->kallsyms_path);
     }
 
-    if (ctx->engine_filter == EPH_ENGINE_EVIDENCE || !strcmp(ctx->detector_filter, "ev_signed_receipt")) {
-        eph_fmt(ctx->kernel_release, sizeof(ctx->kernel_release), "external verifier statement");
+    if (ctx->engine_filter == EPH_ENGINE_EVIDENCE || !strncmp(ctx->detector_filter, "ev_", 3)) {
+        unsigned mode = evidence_metadata_mode(ctx);
+        const char *description = mode == EVIDENCE_QUOTE ? "native TPM quote verification" :
+            mode == EVIDENCE_KEYLIME ? "live Keylime verifier observation" :
+            mode == EVIDENCE_RECEIPT ? "external verifier statement" :
+            mode ? "multiple evidence sources" : "evidence verification inputs not configured";
+        eph_fmt(ctx->kernel_release, sizeof(ctx->kernel_release), "%s", description);
         eph_fmt(ctx->arch, sizeof(ctx->arch), "not asserted by collector");
         eph_strset_init(&ctx->proc_modules);
         return 0;
@@ -459,8 +488,21 @@ static const eph_registry_fn g_registries[] = {
     eph_dkom_detectors,
     eph_platform_detectors,
     eph_evidence_detectors,
+    eph_tpm_detectors,
+    eph_keylime_detectors,
     eph_file_integrity_detectors,
 };
+
+bool eph_evidence_mode_requested(const eph_ctx_t *ctx, const char *id) {
+    if (!strcmp(ctx->detector_filter, id)) return true;
+    if (ctx->engine_filter != EPH_ENGINE_EVIDENCE) return false;
+    unsigned modes = evidence_inputs(ctx);
+    if (!modes) return true;
+    if (!strcmp(id, "ev_signed_receipt")) return (modes & EVIDENCE_RECEIPT) != 0;
+    if (!strcmp(id, "ev_tpm_quote")) return (modes & EVIDENCE_QUOTE) != 0;
+    if (!strcmp(id, "ev_keylime_live")) return (modes & EVIDENCE_KEYLIME) != 0;
+    return false;
+}
 
 static bool selected(const eph_ctx_t *ctx, const eph_detector_t *detector) {
     if (ctx->core_profile && (detector->engine >= EPH_ENGINE_PLATFORM || !strncmp(detector->id, "dkom_", 5))) return false;
@@ -489,7 +531,12 @@ int eph_validate_selection(eph_ctx_t *ctx, bool watch_mode) {
         for (size_t i = 0; i < 64; i++) if (!isxdigit((unsigned char)ctx->baseline_digest[i])) return -EINVAL;
     }
     if ((ctx->evidence_artifact_path[0] || ctx->evidence_signature_path[0] || ctx->evidence_key_path[0] || ctx->expected_nonce[0] || ctx->expected_device[0] || ctx->expected_policy[0]) && !ctx->evidence_path[0]) return -EINVAL;
+    unsigned modes = evidence_inputs(ctx);
+    bool tpm_configured = (modes & EVIDENCE_QUOTE) != 0;
+    bool keylime_configured = (modes & EVIDENCE_KEYLIME) != 0;
+    if ((ctx->core_profile || watch_mode) && (tpm_configured || keylime_configured)) return -EINVAL;
     size_t matches = 0;
+    bool tpm_selected=false, keylime_selected=false;
     bool baseline_selected=false, evidence_selected=false, firmware_selected=false, tasks_selected=false;
     for (size_t r = 0; r < sizeof(g_registries) / sizeof(g_registries[0]); r++) {
         size_t n = 0;
@@ -497,12 +544,15 @@ int eph_validate_selection(eph_ctx_t *ctx, bool watch_mode) {
         for (size_t i = 0; i < n; i++) {
             if (!selected(ctx, &d[i])) continue;
             matches++;
+            tpm_selected |= !strcmp(d[i].id, "ev_tpm_quote");
+            keylime_selected |= !strcmp(d[i].id, "ev_keylime_live");
             baseline_selected |= !strcmp(d[i].id, "fi_file_baseline");
             evidence_selected |= !strcmp(d[i].id, "ev_signed_receipt");
             firmware_selected |= !strcmp(d[i].id, "pl_firmware_integrity");
             tasks_selected |= !strcmp(d[i].id, "dkom_task_consistency");
         }
     }
+    if ((tpm_configured && !tpm_selected) || (keylime_configured && !keylime_selected)) return -EINVAL;
     if ((ctx->baseline_path[0] && !baseline_selected) || (ctx->evidence_path[0] && !evidence_selected) ||
         ((ctx->firmware_image_path[0] || ctx->firmware_baseline_path[0]) && !firmware_selected) ||
         (ctx->task_inventory_path[0] && !tasks_selected)) return -EINVAL;
@@ -737,10 +787,16 @@ void eph_report_print_json(const eph_ctx_t *ctx, const eph_report_t *report) {
     printf("  \"complete\": %s,\n", eph_report_complete(report) ? "true" : "false");
     printf("  \"exit_code\": %d,\n", eph_report_exit_code(report));
     printf("  \"acquisition_id\": "); print_json_escaped(ctx->acquisition_id); printf(",\n");
+    bool evidence_only = ctx->engine_filter == EPH_ENGINE_EVIDENCE || !strncmp(ctx->detector_filter, "ev_", 3);
+    unsigned mode = evidence_metadata_mode(ctx);
+    const char *scope = mode == EVIDENCE_QUOTE ? "native_quote" : mode == EVIDENCE_KEYLIME ? "live_keylime" :
+        mode == EVIDENCE_RECEIPT ? "external_statement" : mode ? "multiple_evidence_sources" : "unconfigured_evidence";
+    const char *source = mode == EVIDENCE_QUOTE ? ctx->tpm_quote_path : mode == EVIDENCE_KEYLIME ? ctx->keylime_url :
+        mode == EVIDENCE_RECEIPT ? ctx->evidence_path : mode ? "multiple_sources" : "";
     printf("  \"metadata_scope\": "); print_json_escaped(ctx->memdump_path[0] ? "offline_acquisition" :
-        (ctx->engine_filter == EPH_ENGINE_EVIDENCE || !strcmp(ctx->detector_filter, "ev_signed_receipt")) ? "external_statement" : "analysis_host"); printf(",\n");
+        evidence_only ? scope : "analysis_host"); printf(",\n");
     printf("  \"source\": "); print_json_escaped(ctx->memdump_path[0] ? ctx->memdump_path :
-        (ctx->engine_filter == EPH_ENGINE_EVIDENCE || !strcmp(ctx->detector_filter, "ev_signed_receipt")) ? ctx->evidence_path : ctx->evidence_path[0] ? "multiple_sources" : "live"); printf(",\n");
+        evidence_only ? source : evidence_inputs(ctx) ? "multiple_sources" : "live"); printf(",\n");
     printf("  \"detectors\": [\n");
     for (size_t i = 0; i < report->result_count; i++) {
         const eph_detector_result_t *r = &report->results[i];

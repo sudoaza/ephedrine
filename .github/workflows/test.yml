@@ -7,8 +7,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y --no-remove build-essential clang libbpf-dev python3 openssl
+      - run: sudo apt-get update && sudo apt-get install -y --no-remove build-essential clang libbpf-dev python3 openssl libssl-dev libcurl4-openssl-dev pkg-config zlib1g-dev libzstd-dev swtpm tpm2-tools curl xz-utils
+      - run: scripts/build-static-curl.sh
       - run: make -j2
       - run: make dynamic -j2
       - run: make test
-      - run: bash -n lab/init.sh lab/build_rootfs.sh
+        env:
+          EPH_REQUIRE_SWTPM: '1'
+      - run: python3 -m unittest discover -s tests -p 'test_tpm*.py' -v
+        env:
+          EPH_REQUIRE_SWTPM: '1'
+          EPH_TEST_BINARY: ${{ github.workspace }}/build/ephedrine
+      - run: python3 -m unittest discover -s tests -p test_keylime.py -v
+        env:
+          EPH_TEST_BINARY: ${{ github.workspace }}/build/ephedrine
+      - run: bash -n lab/init.sh lab/build_rootfs.sh scripts/build-static-curl.sh

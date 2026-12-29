@@ -237,7 +237,7 @@ static int run_signed_receipt(const eph_ctx_t *ctx, eph_report_t *report, eph_de
     eph_fmt(res->verification, sizeof(res->verification), "unverified");
     if (!ctx->evidence_path[0] && !ctx->evidence_signature_path[0] && !ctx->evidence_key_path[0] && !ctx->evidence_artifact_path[0] &&
         !ctx->expected_nonce[0] && !ctx->expected_device[0] && !ctx->expected_policy[0]) {
-        if (ctx->engine_filter == EPH_ENGINE_EVIDENCE || !strcmp(ctx->detector_filter, "ev_signed_receipt"))
+        if (eph_evidence_mode_requested(ctx, "ev_signed_receipt"))
             return reject(res, "signed external evidence was requested but no receipt is configured");
         res->status = EPH_STATUS_SKIPPED;
         eph_fmt(res->status_note, sizeof(res->status_note), "no signed external verifier receipt configured");

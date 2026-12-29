@@ -485,9 +485,17 @@ techniques:
     class: boot_integrity
     detector_module:
       - platform.pl_boot_posture
+      - evidence.ev_tpm_quote
+      - evidence.ev_keylime_live
       - evidence.ev_signed_receipt
     scope: >
-      Local posture and optional authenticated external verifier statements. Native collection does not replay event logs or verify TPM quotes.
+      Local posture observations, native enrolled-AK quote signature and challenge verification,
+      exact selected-SHA256-PCR composite and policy matching, live pinned Keylime API2.4
+      pull-mode verifier state, and optional authenticated external statements. Keylime status
+      includes a recent historical success but does not bind that success to policy-version
+      history or issue a new quote challenge. Native quote verification does not perform
+      AK/EK enrollment, validate EK certificates, replay event logs, or establish the health
+      of unmeasured boot, firmware, runtime, or host components.
 
   - id: T17
     name: Firmware acquisition integrity

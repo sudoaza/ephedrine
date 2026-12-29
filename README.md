@@ -1,6 +1,6 @@
 # Ephedrine
 
-Ephedrine is a Linux rootkit detection framework written in C11 and eBPF. Default scans use a single static binary with no libbpf, libyaml, Volatility, or Python runtime dependency and uses raw Linux syscalls (`openat`, `getdents64`, `faccessat`, `kill`, `bpf`, `perf_event_open`) to resist userland `LD_PRELOAD` interposition.
+Ephedrine is a Linux rootkit detection framework written in C11 and eBPF. The default executable statically links its native quote and HTTPS support and embeds its BPF sensor. Local scans require no libbpf, libyaml, Volatility, Python, or attestation command-line tools. Raw Linux syscalls (`openat`, `getdents64`, `faccessat`, `kill`, `bpf`, `perf_event_open`) reduce ordinary userland `LD_PRELOAD` interposition. Optional evidence modes use explicitly supplied trust inputs.
 
 ## Features
 
@@ -12,19 +12,26 @@ Ephedrine is a Linux rootkit detection framework written in C11 and eBPF. Defaul
   - `out_of_band`: native `/proc/kcore`, ELF64 vmcore, and LiME memory-dump reader (`src/kmem.c`) checking `sys_call_table` (`oob_syscall_table`), x86 function prologues (`oob_dispatcher_prologues`), and VFS/`seq_ops` tables (`oob_vfs_ops_integrity`).
   - `out_of_band` also includes typed offline task graph and credential consistency checks (`dkom_task_consistency`, `dkom_credential_integrity`, `dkom_module_integrity`), with acquisition-bound process-leader inventory comparison.
   - `platform`: boot security posture, firmware acquisition artifact/reference comparison, and virtualization context with explicit evidence limits.
-  - `evidence`: optional pinned-key authentication of fresh external verifier receipts for boot, firmware, host, and telemetry scopes.
+  - `evidence`: native TPM2 quote verification with an enrolled AK and exact selected-PCR policy (`ev_tpm_quote`), authenticated live Keylime API2.4 agent-state observations (`ev_keylime_live`), and optional pinned-key authentication of external verifier receipts (`ev_signed_receipt`).
   - `file_integrity`: digest-pinned regular-file baselines and executable mapping provenance observations.
 - **Single static binary**: the compiled eBPF object (`sensor.bpf.o`) is embedded directly via `.incbin` (`src/bpf/embed_bpf.S`).
 
 ## Build
 
-Requirements include `gcc` with static libc for `make`, `clang` with the BPF target, Linux UAPI headers, and the build-time BPF helper headers provided by `libbpf-dev`. The executable has no libbpf runtime dependency. Debian and Ubuntu builds use the compiler multiarch include directory for Linux types. `BPF_CPPFLAGS` can supply additional include paths.
+Build prerequisites include GCC with static libc, Clang with the BPF target, Linux UAPI headers, `libbpf-dev` for build-time BPF helper headers, OpenSSL 3 development files, and `pkg-config`. Dynamic builds and test harnesses additionally use the system libcurl development package with HTTPS support and libcurl 7.85 or newer. On Debian and Ubuntu these are provided by `build-essential`, `clang`, `libbpf-dev`, `libssl-dev`, `libcurl4-openssl-dev`, and `pkg-config`. The executable has no libbpf runtime dependency. Debian and Ubuntu builds use the compiler multiarch include directory for Linux types. `BPF_CPPFLAGS` can supply additional include paths.
+
+The static target requires the pinned HTTP/TLS-only libcurl built by `scripts/build-static-curl.sh`. The script downloads curl 8.24.0 over HTTPS, verifies the pinned archive SHA-256, and installs the static library under `.deps/curl`. Building it requires the `curl` command, `tar`, XZ support, `sha256sum`, Make, and the OpenSSL development files. The dependency is built explicitly before `make`.
 
 ```bash
+scripts/build-static-curl.sh
 make            # static binary -> build/ephedrine
 make dynamic    # dynamic binary -> build/dynamic/ephedrine
-make test       # unprivileged tests, requires GCC, Python 3, and OpenSSL
+make test       # unprivileged tests with Python 3 and the OpenSSL CLI
 ```
+
+A custom prefix can be supplied to the dependency script and then to Make through `STATIC_CURL_PREFIX`. The dynamic target and test harnesses use the installed OpenSSL/libcurl development packages through `pkg-config`. Native TPM verification calls OpenSSL EVP in-process. Live Keylime requests call libcurl in-process. The optional legacy signed-receipt adapter still invokes `/usr/bin/openssl` when configured.
+
+Static linkage does not embed enrollment keys, PCR policy files, trust bundles, acquired evidence, or network configuration. Live hostname resolution can use `/etc/hosts`, `/etc/resolv.conf`, `/etc/nsswitch.conf`, and platform NSS components depending on the C library. Keylime uses an explicitly supplied verifier CA and optional client credentials. No Keylime connection is made during an unconfigured default scan. Packaging a static binary also requires attention to the licenses of the linked dependencies. The curl build script installs its `COPYING` under the prefix's `share/licenses/libcurl` directory. Retain the applicable OpenSSL and C-library notices and review their redistribution terms for the dependency versions being distributed.
 
 ## Usage
 
@@ -42,7 +49,29 @@ sudo ./build/ephedrine --memdump dump.lime --kallsyms ks.txt --btf kernel.btf  #
 ./build/ephedrine --list-techniques
 ```
 
-Exit code `0` means the selected checks completed without HIGH or CRITICAL findings. Code `1` indicates a CLI error or incomplete checks, code `2` indicates completed checks with alerts, and code `3` indicates alerts alongside incomplete checks. JSON reports expose `complete`, `exit_code`, and `source`. DEGRADED and ERROR results make a scan incomplete. SKIPPED marks an intentionally inapplicable diagnostic, currently the libc comparison in the static build.
+Native TPM verification accepts already captured evidence and an explicitly enrolled key and PCR policy.
+
+```bash
+./build/ephedrine --json -d ev_tpm_quote \
+  --tpm-quote quote.msg --tpm-signature quote.sig --tpm-ak enrolled-ak.pem \
+  --tpm-pcrs observed-pcrs.tsv --tpm-policy enrolled-policy.tsv \
+  --tpm-nonce "$CURRENT_TPM_CHALLENGE"
+```
+
+All six inputs are required. The C verifier checks the AK signature, exact qualifying-data challenge, selected SHA256 PCR composite, and exact enrollment policy without launching quote tools or a verifier subprocess. The accepted formats and trust assumptions are documented in [native TPM2 verification](docs/tpm.md). An unconfigured native quote detector is skipped during an ordinary scan.
+
+Live Keylime integration uses an existing verifier and enrolled agent.
+
+```bash
+./build/ephedrine --json -d ev_keylime_live \
+  --keylime-url https://verifier.example:8881 --keylime-agent "$ENROLLED_AGENT_ID" \
+  --keylime-ca verifier-ca.pem --keylime-policy-digest "$APPROVED_TPM_POLICY_SHA256" \
+  --keylime-max-age 300
+```
+
+The [Keylime adapter](docs/keylime.md) deliberately supports the API2.4 single-agent pull-mode contract. It authenticates the HTTPS endpoint, checks the currently exposed TPM-policy fingerprint, and requires a recent historical successful-attestation timestamp and count for a healthy polling result. That status response does not bind the historical success to a policy-version history. The GET request does not issue a new quote challenge or repeat the verifier's evidence evaluation. Separate IMA and measured-boot policies remain outside this adapter's policy pinning. Client certificates can be configured as a pair for deployments using mutual TLS.
+
+Exit code `0` means the selected checks completed without HIGH or CRITICAL findings. Code `1` indicates a CLI error or incomplete checks, code `2` indicates completed checks with alerts, and code `3` indicates alerts alongside incomplete checks. JSON reports expose `complete`, `exit_code`, and `source`. DEGRADED and ERROR results make a scan incomplete. SKIPPED marks an intentionally inapplicable diagnostic or optional evidence mode with no configured inputs. The libc comparison is skipped in the static build.
 
 Offline dumps require their saved kallsyms file and automatically select the memory and DKOM detectors. `--profile core` selects the original three memory checks. They never scan the analysis host's modules, processes, or persistence paths. Saved kallsyms without a dump also limits selection to memory detectors. Report metadata identifies offline acquisition rather than the analysis host's kernel. Supply symbols, raw BTF, and vmlinux from the same kernel and acquisition.
 
@@ -104,12 +133,18 @@ Optional overrides:
    - **Userland**: add a mode to `/opt/lab/eph_fixture_user` in `lab/build_rootfs.sh` or plant a file in `plant()` inside `lab/init.sh`.
 3. Add a structured expectation to `lab/validate.py`, add regression cases to `tests/test_regressions.py`, and run `make test` and `make lab`.
 
-The regression suite uses synthetic memory images, BTF, isolated filesystem trees, ephemeral signature keys, and mocked watch syscalls. It never loads a kernel module, attaches BPF, or plants host persistence. Test-only sensor placeholders are linked only into those harnesses. Production builds always embed the compiled sensor. CI builds the static and dynamic executables and runs this suite. The privileged guest lab is a separate validation step.
+The regression suite uses synthetic memory images, BTF, isolated filesystem trees, ephemeral signature keys, and mocked watch syscalls. It never loads a kernel module, attaches BPF, or plants host persistence. Native quote tests cover established RSA and EC verification with synthetic TPM wire records. The additional interoperability suite uses `swtpm` and `tpm2-tools` to create an AK and quote inside an owned software TPM bound to loopback TCP. Every TPM tool command explicitly targets that instance. It never falls back to a host TPM or `/dev/tpm`.
 
-Additional evidence and integrity checks are documented in [platform evidence](docs/platform.md), [signed verifier receipts](docs/evidence.md), and [file integrity](docs/file-integrity.md). Each detector result includes `source`, `verification`, `coverage`, and `observed_at`. Acquisition labels and caller-provided metadata are recorded as assertions. A completed check supports only its stated scope. SKIPPED checks remain visible and do not establish that the corresponding threat class was assessed.
+```bash
+EPH_REQUIRE_SWTPM=1 python3 -m unittest discover -s tests -p test_tpm_swtpm.py -v
+```
 
-The `all` profile is the default. The `core` profile preserves the original 13-detector scope for the existing disposable mechanism lab. New DKOM, platform, receipt, and file checks have separate synthetic regression fixtures. The native platform collector does not verify TPM quotes, replay measured-boot logs, read arbitrary installed SPI flash, or attest a host from inside a guest. Those conclusions require externally evaluated evidence with an appropriate acquisition and trust boundary. The optional receipt adapter uses `/usr/bin/openssl` only when explicitly configured.
+Missing emulator tools cause an explicit skip in an ordinary local test run. `EPH_REQUIRE_SWTPM=1` makes their absence fail, and CI installs both packages and requires these tests. The suite checks actual TPM2 quote/signature wire interoperability and rejection of changed challenges, PCR values, and policy. Keylime tests use a loopback HTTPS/mTLS schema fixture with temporary certificates. These tests have not exercised a physical TPM, production AK enrollment, a real Keylime deployment, or production measured-boot policy. Test-only sensor placeholders are linked only into the harnesses. Production builds always embed the compiled sensor. CI builds static and dynamic executables and checks the production binary against the interoperability and HTTPS fixtures. The privileged guest lab is a separate validation step.
+
+Additional evidence and integrity checks are documented in [platform evidence](docs/platform.md), [native TPM2 verification](docs/tpm.md), [live Keylime state](docs/keylime.md), [signed verifier receipts](docs/evidence.md), and [file integrity](docs/file-integrity.md). Each detector result includes `source`, `verification`, `coverage`, and `observed_at`. Acquisition labels and caller-provided metadata are recorded as assertions. A completed check supports only its stated scope. SKIPPED checks remain visible and do not establish that the corresponding threat class was assessed.
+
+The `all` profile is the default. The `core` profile preserves the original 13-detector scope for the existing disposable mechanism lab. DKOM, platform, evidence, and file checks have separate regression fixtures. The platform collector's posture observations, the native quote verifier, the live verifier-state adapter, and the receipt importer retain distinct coverage scopes. Native quote verification establishes the supplied enrolled-key signature, challenge binding, and selected-PCR policy result. AK hardware provenance, EK certification, challenge lifecycle, event-log replay, and the health of unmeasured runtime or firmware components require appropriate enrollment and acquisition processes. The platform collector performs no arbitrary installed SPI-flash readback or host attestation from inside a guest. A signed receipt or a Keylime status result supports the scope its trusted source actually evaluated.
 
 JSON consumer sequence numbers describe records emitted after collection and can help an external collector identify transport gaps. They do not prove that the kernel emitted every relevant event. Local boot identity and heartbeats are observations from the inspected host. Signed witness continuity evidence remains a separate verification scope.
 
-Top-level `metadata_scope` identifies whether kernel/architecture metadata describes the analysis host, an offline acquisition, or an external statement. Per-detector provenance controls the interpretation of individual results. An external-only evidence run avoids loading the analysis host's process/module symbol context.
+Top-level `metadata_scope` identifies whether kernel/architecture metadata describes the analysis host, an offline acquisition, a native quote verification, a live verifier observation, or an external statement. Combined evidence modes use `multiple_evidence_sources`, and an explicit evidence engine with no inputs uses `unconfigured_evidence`. Per-detector provenance controls the interpretation of individual results. An evidence-only run avoids loading the analysis host's process/module symbol context.

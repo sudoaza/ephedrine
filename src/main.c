@@ -26,6 +26,20 @@ static void print_usage(const char *prog) {
            "      --bpf-obj <path>     Override embedded eBPF sensor object path\n"
            "      --watch <seconds>    Attach embedded eBPF behavioral sensor and monitor events\n"
            "                           (requires CAP_BPF/CAP_SYS_ADMIN; 0 = until Ctrl-C)\n"
+           "      --tpm-quote <path>       Raw TPM2 quote attestation bytes\n"
+           "      --tpm-signature <path>   TPMT_SIGNATURE binary\n"
+           "      --tpm-ak <path>          Enrolled AK public key PEM\n"
+           "      --tpm-pcrs <path>        Captured selected SHA256 PCR values\n"
+           "      --tpm-policy <path>      Approved PCR selection and values\n"
+           "      --tpm-nonce <hex>        Current expected quote challenge\n"
+           "      --keylime-url <https>   Verifier base URL\n"
+           "      --keylime-agent <id>     Enrolled agent identity\n"
+           "      --keylime-ca <path>      Trusted verifier CA bundle\n"
+           "      --keylime-client-cert <path> Mutual TLS certificate\n"
+           "      --keylime-client-key <path> Mutual TLS private key\n"
+           "      --keylime-api-version <version> Supported API (default 2.4)\n"
+           "      --keylime-policy-digest <hex> Pinned returned policy bytes\n"
+           "      --keylime-max-age <sec>  Maximum successful attestation age\n"
            "      --profile <all|core>    All detectors or original 13 core checks\n"
            "      --task-inventory <path>  Snapshot-bound process leader inventory\n"
            "      --page-table-root <hex> Physical x86-64 4-level page-table root\n"
@@ -90,6 +104,20 @@ int main(int argc, char **argv) {
         {"expected-device", required_argument, NULL, 1111},
         {"expected-policy", required_argument, NULL, 1112},
         {"evidence-artifact", required_argument, NULL, 1203},
+        {"tpm-quote", required_argument, NULL, 1300},
+        {"tpm-signature", required_argument, NULL, 1301},
+        {"tpm-ak", required_argument, NULL, 1302},
+        {"tpm-pcrs", required_argument, NULL, 1303},
+        {"tpm-policy", required_argument, NULL, 1304},
+        {"tpm-nonce", required_argument, NULL, 1305},
+        {"keylime-url", required_argument, NULL, 1306},
+        {"keylime-agent", required_argument, NULL, 1307},
+        {"keylime-ca", required_argument, NULL, 1308},
+        {"keylime-client-cert", required_argument, NULL, 1309},
+        {"keylime-client-key", required_argument, NULL, 1310},
+        {"keylime-api-version", required_argument, NULL, 1311},
+        {"keylime-policy-digest", required_argument, NULL, 1312},
+        {"keylime-max-age", required_argument, NULL, 1400},
         {"profile", required_argument, NULL, 1202},
         {"page-table-root", required_argument, NULL, 1200},
         {"evidence-max-age", required_argument, NULL, 1201},
@@ -99,6 +127,7 @@ int main(int argc, char **argv) {
 
     int opt;
     while ((opt = getopt_long(argc, argv, "e:d:jvh", long_opts, NULL)) != -1) {
+        if ((opt >= 1306 && opt <= 1312) || opt == 1400) ctx.keylime_requested = true;
         switch (opt) {
         case 'e': {
             int eng = eph_engine_from_name(optarg);
@@ -206,6 +235,66 @@ int main(int argc, char **argv) {
             if (!*optarg || strlen(optarg) >= sizeof(ctx.expected_policy)) return 1;
             eph_fmt(ctx.expected_policy, sizeof(ctx.expected_policy), "%s", optarg);
             break;
+        case 1300:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.tpm_quote_path)) return 1;
+            eph_fmt(ctx.tpm_quote_path, sizeof(ctx.tpm_quote_path), "%s", optarg);
+            break;
+        case 1301:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.tpm_signature_path)) return 1;
+            eph_fmt(ctx.tpm_signature_path, sizeof(ctx.tpm_signature_path), "%s", optarg);
+            break;
+        case 1302:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.tpm_ak_path)) return 1;
+            eph_fmt(ctx.tpm_ak_path, sizeof(ctx.tpm_ak_path), "%s", optarg);
+            break;
+        case 1303:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.tpm_pcrs_path)) return 1;
+            eph_fmt(ctx.tpm_pcrs_path, sizeof(ctx.tpm_pcrs_path), "%s", optarg);
+            break;
+        case 1304:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.tpm_policy_path)) return 1;
+            eph_fmt(ctx.tpm_policy_path, sizeof(ctx.tpm_policy_path), "%s", optarg);
+            break;
+        case 1305:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.tpm_nonce)) return 1;
+            eph_fmt(ctx.tpm_nonce, sizeof(ctx.tpm_nonce), "%s", optarg);
+            break;
+        case 1306:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.keylime_url)) return 1;
+            eph_fmt(ctx.keylime_url, sizeof(ctx.keylime_url), "%s", optarg);
+            break;
+        case 1307:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.keylime_agent_id)) return 1;
+            eph_fmt(ctx.keylime_agent_id, sizeof(ctx.keylime_agent_id), "%s", optarg);
+            break;
+        case 1308:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.keylime_ca_path)) return 1;
+            eph_fmt(ctx.keylime_ca_path, sizeof(ctx.keylime_ca_path), "%s", optarg);
+            break;
+        case 1309:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.keylime_client_cert_path)) return 1;
+            eph_fmt(ctx.keylime_client_cert_path, sizeof(ctx.keylime_client_cert_path), "%s", optarg);
+            break;
+        case 1310:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.keylime_client_key_path)) return 1;
+            eph_fmt(ctx.keylime_client_key_path, sizeof(ctx.keylime_client_key_path), "%s", optarg);
+            break;
+        case 1311:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.keylime_api_version)) return 1;
+            eph_fmt(ctx.keylime_api_version, sizeof(ctx.keylime_api_version), "%s", optarg);
+            break;
+        case 1312:
+            if (!*optarg || strlen(optarg) >= sizeof(ctx.keylime_policy_digest)) return 1;
+            eph_fmt(ctx.keylime_policy_digest, sizeof(ctx.keylime_policy_digest), "%s", optarg);
+            break;
+        case 1400: {
+            char *end = NULL;
+            errno = 0;
+            unsigned long age = strtoul(optarg, &end, 10);
+            if (errno || !*optarg || *optarg == '-' || *end || !age || age > 86400) return 1;
+            ctx.keylime_max_age = (unsigned int)age;
+            break;
+        }
         case 1203:
             if (!*optarg || strlen(optarg) >= sizeof(ctx.evidence_artifact_path)) return 1;
             eph_fmt(ctx.evidence_artifact_path, sizeof(ctx.evidence_artifact_path), "%s", optarg);

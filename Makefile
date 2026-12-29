@@ -4,7 +4,17 @@ ARCH    := $(shell uname -m | sed 's/x86_64/x86/; s/aarch64/arm64/')
 
 BUILD_FLAGS ?= -DEPH_STATIC_BUILD
 LINK_FLAGS ?= -static
-CFLAGS     := -std=gnu11 -O2 -g -Wall -Wextra -Werror -Iinclude
+STATIC_CURL_PREFIX ?= $(abspath .deps/curl)
+PKG_CONFIG ?= pkg-config
+ifeq ($(LINK_FLAGS),-static)
+NATIVE_CFLAGS := $(shell PKG_CONFIG_PATH="$(STATIC_CURL_PREFIX)/lib/pkgconfig" $(PKG_CONFIG) --cflags openssl libcurl)
+NATIVE_LIBS := $(shell PKG_CONFIG_PATH="$(STATIC_CURL_PREFIX)/lib/pkgconfig" $(PKG_CONFIG) --static --libs openssl libcurl)
+NATIVE_ARCHIVE := $(wildcard $(STATIC_CURL_PREFIX)/lib/libcurl.a)
+else
+NATIVE_CFLAGS := $(shell $(PKG_CONFIG) --cflags openssl libcurl)
+NATIVE_LIBS := $(shell $(PKG_CONFIG) --libs openssl libcurl)
+endif
+CFLAGS     := -std=gnu11 -O2 -g -Wall -Wextra -Werror -Iinclude $(NATIVE_CFLAGS)
 BPF_CFLAGS := -O2 -g -target bpf -D__TARGET_ARCH_$(ARCH) -Iinclude -I/usr/include/$(shell $(CC) -dumpmachine) $(BPF_CPPFLAGS) -Wall -Wextra -Werror
 
 BUILD_DIR ?= build
@@ -22,7 +32,7 @@ LAB_KDIR   ?= /usr/lib/modules/$(LAB_KVER)/build
 LAB_KERNEL ?= lab/kernel/usr/lib/modules/$(LAB_KVER)/vmlinuz
 LAB_LOG    ?= lab/results/latest.raw.log
 
-# Default: single 100% static self-contained binary (zero .so, zero external files)
+# Default: one static executable. Evidence modes require explicit trust/input files.
 all: $(TARGET)
 
 # Fallback for environments without static libc.a
@@ -41,9 +51,9 @@ $(BUILD_DIR)/%.o: src/%.c include/ephedrine.h include/eph_events.h $(wildcard in
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(BUILD_FLAGS) -c -o $@ $<
 
-$(TARGET): $(OBJS)
+$(TARGET): $(OBJS) $(NATIVE_ARCHIVE) | native-deps
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(LINK_FLAGS) -o $@ $^
+	$(CC) $(CFLAGS) $(LINK_FLAGS) -o $@ $(OBJS) $(NATIVE_LIBS)
 
 clean:
 	rm -rf $(BUILD_DIR)
@@ -62,3 +72,9 @@ lab: $(TARGET)
 .PHONY: test
 test:
 	python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+.PHONY: native-deps
+native-deps:
+ifeq ($(LINK_FLAGS),-static)
+	@test -f "$(STATIC_CURL_PREFIX)/lib/libcurl.a" || { printf '%s\n' 'Build the pinned static transport first with scripts/build-static-curl.sh'; exit 1; }
+endif

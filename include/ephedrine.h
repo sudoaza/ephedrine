@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#define EPHEDRINE_VERSION "0.3.0"
+#define EPHEDRINE_VERSION "0.4.0"
 
 /* --- Enums --- */
 
@@ -209,6 +209,22 @@ typedef struct {
     char expected_policy[128];
     unsigned int evidence_max_age;
 
+    char tpm_quote_path[256];
+    char tpm_signature_path[256];
+    char tpm_ak_path[256];
+    char tpm_pcrs_path[256];
+    char tpm_policy_path[256];
+    char tpm_nonce[129];
+    char keylime_url[512];
+    char keylime_agent_id[128];
+    char keylime_ca_path[256];
+    char keylime_client_cert_path[256];
+    char keylime_client_key_path[256];
+    char keylime_api_version[16];
+    char keylime_policy_digest[65];
+    unsigned int keylime_max_age;
+    bool keylime_requested;
+
     /* Runtime flags */
     int  engine_filter;       /* -1 = all, else eph_engine_t */
     char detector_filter[64]; /* "" = all */
@@ -258,6 +274,7 @@ int         eph_engine_from_name(const char *name);
 const char *eph_severity_name(eph_severity_t sev);
 const char *eph_status_name(eph_run_status_t st);
 
+bool eph_evidence_mode_requested(const eph_ctx_t *ctx, const char *id);
 int  eph_validate_selection(eph_ctx_t *ctx, bool watch_mode);
 bool eph_report_complete(const eph_report_t *report);
 int  eph_report_exit_code(const eph_report_t *report);
@@ -292,6 +309,8 @@ const eph_detector_t *eph_out_of_band_detectors(size_t *count);
 const eph_detector_t *eph_dkom_detectors(size_t *count);
 const eph_detector_t *eph_platform_detectors(size_t *count);
 const eph_detector_t *eph_evidence_detectors(size_t *count);
+const eph_detector_t *eph_tpm_detectors(size_t *count);
+const eph_detector_t *eph_keylime_detectors(size_t *count);
 const eph_detector_t *eph_file_integrity_detectors(size_t *count);
 int eph_sha256_fd(int fd, char hex[65]);
 int eph_sha256_file(const char *path, char hex[65]);

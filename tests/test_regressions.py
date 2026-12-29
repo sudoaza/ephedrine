@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import json
 import os
+import shlex
 from pathlib import Path
 import struct
 import subprocess
@@ -50,25 +51,27 @@ class Regressions(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix='regression-', dir=REPO / 'build')
         cls.root = Path(cls.temp.name)
         cls.flags = [os.environ.get('CC', 'gcc'), '-std=gnu11', '-O2', '-g', '-Wall', '-Wextra', '-Werror', '-DEPH_STATIC_BUILD', '-I' + str(REPO / 'include')]
+        cls.flags += shlex.split(subprocess.check_output(['pkg-config','--cflags','openssl','libcurl'],text=True))
+        cls.libraries = shlex.split(subprocess.check_output(['pkg-config','--libs','openssl','libcurl'],text=True))
         cls.objects = []
         sources = [p for p in sorted((REPO / 'src').glob('*.c')) if p.name != 'main.c'] + sorted((REPO / 'src/detectors').glob('*.c'))
         for source in sources:
-            obj = cls.root / (source.stem + '.o')
+            obj = cls.root / ('_'.join(source.relative_to(REPO / 'src').with_suffix('').parts) + '.o')
             result = command([*cls.flags, '-c', source, '-o', obj])
             if result.returncode:
                 raise RuntimeError(result.stderr)
             cls.objects.append(obj)
         cls.cli = cls.root / 'cli'
-        result = command([*cls.flags, REPO / 'src/main.c', REPO / 'tests/cli_context.c', REPO / 'tests/sensor_placeholder.S', *cls.objects, '-Wl,--wrap=eph_ctx_init', '-o', cls.cli])
+        result = command([*cls.flags, REPO / 'src/main.c', REPO / 'tests/cli_context.c', REPO / 'tests/sensor_placeholder.S', *cls.objects, '-Wl,--wrap=eph_ctx_init', '-o', cls.cli, *cls.libraries])
         if result.returncode:
             raise RuntimeError(result.stderr)
         cls.watch = cls.root / 'watch_format'
-        result = command([*cls.flags, REPO / 'tests/watch_format.c', REPO / 'tests/sensor_placeholder.S', *[p for p in cls.objects if p.stem != 'behavioral'], '-o', cls.watch])
+        result = command([*cls.flags, REPO / 'tests/watch_format.c', REPO / 'tests/sensor_placeholder.S', *[p for p in cls.objects if p.stem != 'detectors_behavioral'], '-o', cls.watch, *cls.libraries])
         if result.returncode:
             raise RuntimeError(result.stderr)
 
         cls.runner = cls.root / 'watch_runner'
-        result = command([*cls.flags, REPO / 'tests/watch_runner.c', REPO / 'tests/sensor_placeholder.S', *[p for p in cls.objects if p.stem != 'behavioral'], '-o', cls.runner])
+        result = command([*cls.flags, REPO / 'tests/watch_runner.c', REPO / 'tests/sensor_placeholder.S', *[p for p in cls.objects if p.stem != 'detectors_behavioral'], '-o', cls.runner, *cls.libraries])
         if result.returncode:
             raise RuntimeError(result.stderr)
 
@@ -126,9 +129,57 @@ class Regressions(unittest.TestCase):
         self.assertEqual(run.returncode, 1)
 
     def test_empty_input_paths_cannot_silently_change_source(self):
-        for option in ['--memdump','--kallsyms','--btf','--vmlinux','--bpf-obj','--detector']:
+        for option in ['--memdump','--kallsyms','--btf','--vmlinux','--bpf-obj','--detector',
+                       '--tpm-quote','--tpm-signature','--tpm-ak','--tpm-pcrs','--tpm-policy','--tpm-nonce',
+                       '--keylime-url','--keylime-agent','--keylime-ca','--keylime-client-cert',
+                       '--keylime-client-key','--keylime-api-version','--keylime-policy-digest']:
             run = command([self.cli, option, ''], env=self.env)
             self.assertEqual(run.returncode, 1, option)
+
+    def test_native_evidence_inputs_cannot_be_silently_excluded(self):
+        for option, value in [('--tpm-quote','quote.bin'),('--tpm-signature','quote.sig'),
+                              ('--tpm-ak','ak.pem'),('--tpm-pcrs','pcrs.tsv'),
+                              ('--tpm-policy','policy.tsv'),('--tpm-nonce','11'),
+                              ('--keylime-url','https://localhost:1'),('--keylime-agent','agent'),
+                              ('--keylime-ca','ca.pem'),('--keylime-client-cert','client.pem'),
+                              ('--keylime-client-key','client.key'),('--keylime-policy-digest','00'*32),
+                              ('--keylime-api-version','2.4'),('--keylime-max-age','300')]:
+            for selection in [['-d','ki_ebpf_inventory'],['--profile','core'],['--watch','1']]:
+                run = command([self.cli, *selection, option, value], env=self.env)
+                self.assertEqual(run.returncode, 1, (option, selection))
+                self.assertEqual(run.stdout, '', (option, selection))
+
+    def test_evidence_engine_only_requires_configured_mode(self):
+        modes = [('--tpm-nonce','11','ev_tpm_quote','native_quote'),
+                 ('--keylime-agent','agent','ev_keylime_live','live_keylime'),
+                 ('--keylime-api-version','2.4','ev_keylime_live','live_keylime'),
+                 ('--keylime-max-age','300','ev_keylime_live','live_keylime'),
+                 ('--evidence','receipt','ev_signed_receipt','external_statement')]
+        for option, value, detector, scope in modes:
+            run, report = self.scan('-e','evidence',option,value,offline=False)
+            self.assertEqual(run.returncode, 1, (option, run.stderr))
+            self.assertEqual(report['metadata_scope'], scope)
+            statuses = {row['id']: row['status'] for row in report['detectors']}
+            self.assertEqual(statuses.pop(detector), 'DEGRADED')
+            self.assertEqual(set(statuses.values()), {'SKIPPED'})
+
+    def test_explicit_evidence_engine_without_inputs_is_incomplete(self):
+        run, report = self.scan('-e','evidence',offline=False)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual({row['status'] for row in report['detectors']}, {'DEGRADED'})
+        self.assertEqual(report['metadata_scope'], 'unconfigured_evidence')
+        self.assertEqual(report['source'], '')
+
+    def test_multiple_evidence_modes_preserve_source_scope(self):
+        run, report = self.scan('-e','evidence','--tpm-nonce','11','--keylime-agent','agent',offline=False)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(report['metadata_scope'], 'multiple_evidence_sources')
+        self.assertEqual(report['source'], 'multiple_sources')
+        self.assertEqual(report['kernel'], 'multiple evidence sources')
+        statuses = {row['id']: row['status'] for row in report['detectors']}
+        self.assertEqual(statuses['ev_signed_receipt'], 'SKIPPED')
+        self.assertEqual(statuses['ev_tpm_quote'], 'DEGRADED')
+        self.assertEqual(statuses['ev_keylime_live'], 'DEGRADED')
 
     def test_configured_inputs_cannot_be_silently_excluded(self):
         run = command([self.cli, '-d', 'oob_syscall_table', '--evidence', 'receipt'], env=self.env)
