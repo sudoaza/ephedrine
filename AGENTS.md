@@ -36,6 +36,8 @@ Ephedrine is a self-contained C11 + eBPF Linux rootkit detection framework compi
 - **Raw syscalls for sensitive reads**: use `eph_raw_read_file`, `eph_raw_list_dir`, `eph_raw_path_exists`, `eph_raw_kill` in detectors rather than `fopen`/`opendir` (except where `cv_libc_vs_syscall_dir` intentionally compares libc `readdir()` against raw `getdents64`).
 - **Read lookups once**: shared state (`/proc/modules`, `/proc/kallsyms`) is loaded once in `eph_ctx_init()` and passed via `const eph_ctx_t *ctx`. Do not re-parse them inside detectors.
 - **Tight exemptions**: any false-positive exemption (e.g., `is_kernel_pseudo_module_sym` in `kernel_integrity.c`, `is_known_benign_preload` in `persistence.c`) must verify concrete system invariants (such as `/sys/module/<name>` absence or full install prefix) rather than trusting basenames alone.
+- **Ownership decisions**: use the exact named symbol entry for table ownership. Conflicting addresses or ownership aliases make coverage incomplete. Nearest-symbol resolution is suitable for descriptive annotations, not ownership-based exclusions.
+- **BTF callback coverage**: distinguish variable-backed typing from named-structure fallback in reports. Reject invalid nonzero references and modifier cycles while preserving valid void pointers, including modifier-qualified void. Missing or skipped coverage must remain incomplete, and alerts from other tables must be retained.
 - **Keep `main.c` thin**: reusable logic belongs in `core.c`, `kmem.c`, or `src/detectors/`.
 
 Run `make test` for unprivileged regression coverage, including OpenSSL-backed optional receipt tests. The legacy guest mechanism lab explicitly uses `--profile core`. `make` and `make dynamic` build the real embedded BPF sensor.
