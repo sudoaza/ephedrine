@@ -390,6 +390,15 @@ static const struct {
     { "udp6_seq_ops", "seq_operations" },
 };
 
+static void ops_coverage_append(eph_detector_result_t *res,
+                                const char *symbol, const char *reason) {
+    size_t used = strlen(res->coverage);
+    if (used < sizeof(res->coverage) - 1) {
+        eph_fmt(res->coverage + used, sizeof(res->coverage) - used,
+                "%s: %s; ", symbol, reason);
+    }
+}
+
 static int run_oob_vfs_ops_integrity(const eph_ctx_t *ctx,
                                      eph_report_t *report,
                                      eph_detector_result_t *res) {
@@ -399,46 +408,103 @@ static int run_oob_vfs_ops_integrity(const eph_ctx_t *ctx,
     eph_fmt(default_btf, sizeof(default_btf), "%s/kernel/btf/vmlinux", ctx->sys_root);
     const char *btf = ctx->btf_path[0] ? ctx->btf_path : default_btf;
     size_t resolved = 0, checked = 0, failed = 0, tables = 0;
+    size_t variable_types = 0, fallback_types = 0, module_tables = 0, ambiguous_tables = 0;
+    eph_fmt(res->source, sizeof(res->source), "%s", km.path);
+    eph_fmt(res->verification, sizeof(res->verification), "symbol-metadata and BTF layout checks");
+    eph_fmt(res->coverage, sizeof(res->coverage), "core-owned tables only; BTF must match acquisition; ");
     for (size_t t = 0; t < sizeof(g_ops_tables) / sizeof(g_ops_tables[0]); t++) {
         const char *symbol = g_ops_tables[t].symbol;
-        uint64_t address = 0, symbol_offset = 0;
-        if (!eph_kallsyms_find(&ctx->kallsyms, symbol, &address)) continue;
-        resolved++;
-        /* Module-owned tables (e.g. ipv6=m) legitimately point outside core text. */
-        const eph_ksym_t *owner = eph_kallsyms_resolve(&ctx->kallsyms, address, &symbol_offset);
-        if (owner && owner->module) { failed++; continue; }
-        size_t offsets[128], object_size = 0, count = 0;
-        if ((ctx->memdump_path[0] && !ctx->btf_path[0]) ||
-            eph_btf_callbacks(btf, symbol, g_ops_tables[t].structure, &object_size, offsets, 128, &count) < 0) {
-            failed++;
+        const eph_ksym_t *owner = NULL;
+        int lookup = eph_kallsyms_lookup_exact(&ctx->kallsyms, symbol, &owner);
+        if (lookup == -ENOENT) {
+            ops_coverage_append(res, symbol, "not present");
             continue;
         }
-        /* BTF supplies the object layout and only its actual callback fields.
-         * Never interpret padding, flags, owner/data pointers, or adjacent objects. */
+        if (lookup < 0) {
+            failed++;
+            if (lookup == -EEXIST) {
+                ambiguous_tables++;
+                ops_coverage_append(res, symbol, "skipped ambiguous symbol address/owner");
+            } else {
+                ops_coverage_append(res, symbol, "skipped invalid symbol metadata");
+            }
+            continue;
+        }
+        uint64_t address = owner->addr;
+        resolved++;
+        if (!address) {
+            failed++;
+            ops_coverage_append(res, symbol, "skipped address unavailable");
+            continue;
+        }
+        /* Module-owned tables (e.g. ipv6=m) legitimately point outside core text. */
+        if (owner->module) {
+            char reason[96];
+            eph_fmt(reason, sizeof(reason), "skipped module owner=%.40s", owner->module);
+            module_tables++;
+            failed++;
+            ops_coverage_append(res, symbol, reason);
+            continue;
+        }
+        size_t offsets[128], object_size = 0, count = 0;
+        bool used_fallback = false;
+        if (ctx->memdump_path[0] && !ctx->btf_path[0]) {
+            failed++;
+            ops_coverage_append(res, symbol, "skipped offline BTF not supplied");
+            continue;
+        }
+        if (eph_btf_callbacks(btf, symbol, g_ops_tables[t].structure, &object_size,
+                              offsets, 128, &count, &used_fallback) < 0) {
+            failed++;
+            ops_coverage_append(res, symbol, "skipped unusable BTF callback layout");
+            continue;
+        }
+        /* BTF supplies callback offsets. Without a VAR, the symbol-to-structure
+         * association comes from g_ops_tables, not from per-variable metadata. */
         size_t available = eph_kallsyms_func_size(&ctx->kallsyms, address, object_size);
-        if (available < object_size) { failed++; continue; }
+        if (available < object_size) {
+            failed++;
+            ops_coverage_append(res, symbol, "skipped layout exceeds symbol span");
+            continue;
+        }
         tables++;
+        if (used_fallback) fallback_types++;
+        else variable_types++;
+        size_t table_checked = 0, table_failed = 0;
         for (size_t i = 0; i < count; i++) {
             uint64_t pointer = 0;
             if (address > UINT64_MAX - offsets[i] ||
                 eph_kmem_read_vaddr(&km, address + offsets[i], &pointer, sizeof(pointer)) < 0) {
                 failed++;
+                table_failed++;
                 continue;
             }
             checked++;
+            table_checked++;
             if (!pointer || in_core_text(&ctx->kallsyms, pointer)) continue;
             char artifact[512];
             eph_fmt(artifact, sizeof(artifact), "%s+0x%zx -> 0x%llx",
                     symbol, offsets[i], (unsigned long long)pointer);
             eph_report_add_finding(report, "oob_vfs_ops_integrity", EPH_ENGINE_OUT_OF_BAND,
                 "T4", EPH_SEV_CRITICAL, "Kernel operations callback outside core text", artifact,
-                "Typed callback read from kernel memory using matching BTF. Verify callback ownership and acquisition provenance.");
+                used_fallback
+                    ? "Callback read using a declared symbol-to-structure mapping and BTF layout. Verify that mapping, callback ownership, and acquisition provenance."
+                    : "Callback read using its BTF variable type. Verify callback ownership and acquisition provenance.");
         }
+        char reason[128];
+        if (used_fallback) {
+            eph_fmt(reason, sizeof(reason), "declared fallback struct=%s callbacks=%zu/%zu read_failures=%zu",
+                    g_ops_tables[t].structure, table_checked, count, table_failed);
+        } else {
+            eph_fmt(reason, sizeof(reason), "BTF variable type callbacks=%zu/%zu read_failures=%zu",
+                    table_checked, count, table_failed);
+        }
+        ops_coverage_append(res, symbol, reason);
     }
     if (!tables || !checked || failed) res->status = EPH_STATUS_DEGRADED;
     eph_fmt(res->status_note, sizeof(res->status_note),
-            "resolved=%zu tables=%zu callbacks=%zu failed=%zu (core-kernel tables with matching BTF types required)",
-            resolved, tables, checked, failed);
+            "resolved=%zu tables=%zu callbacks=%zu failed=%zu variable_types=%zu fallback_types=%zu module_tables=%zu ambiguous_tables=%zu",
+            resolved, tables, checked, failed, variable_types, fallback_types, module_tables, ambiguous_tables);
     eph_kmem_close(&km);
     return 0;
 }

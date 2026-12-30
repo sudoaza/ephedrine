@@ -141,6 +141,48 @@ bool eph_kallsyms_find(const eph_kallsyms_t *ks, const char *name, uint64_t *out
     return false;
 }
 
+static bool same_ksym_owner(const eph_ksym_t *a, const eph_ksym_t *b) {
+    if (!a->module || !b->module) return a->module == b->module;
+    return strcmp(a->module, b->module) == 0;
+}
+
+int eph_kallsyms_lookup_exact(const eph_kallsyms_t *ks, const char *name,
+                              const eph_ksym_t **out_symbol) {
+    if (!out_symbol) return -EINVAL;
+    *out_symbol = NULL;
+    if (!ks || !name || !*name) return -EINVAL;
+    if (!ks->loaded || !ks->count) return -ENOENT;
+    if (!ks->syms) return -EINVAL;
+
+    const eph_ksym_t *found = NULL;
+    for (size_t i = 0; i < ks->count; i++) {
+        const eph_ksym_t *symbol = &ks->syms[i];
+        if (!symbol->name || strcmp(symbol->name, name)) continue;
+        if (found && (symbol->addr != found->addr || !same_ksym_owner(symbol, found))) {
+            return -EEXIST;
+        }
+        found = symbol;
+    }
+    if (!found) return -ENOENT;
+
+    /* A redacted zero address identifies an unavailable record, not a physical
+     * address shared by every other redacted symbol. Named duplicates above
+     * must still agree, but unrelated zero-address names are not aliases. */
+    if (!found->addr) {
+        *out_symbol = found;
+        return 0;
+    }
+
+    /* A nearest-symbol resolver is unsuitable for ownership decisions: aliases
+     * at the exact address must agree with the selected named record. */
+    for (size_t i = 0; i < ks->count; i++) {
+        const eph_ksym_t *alias = &ks->syms[i];
+        if (alias->addr == found->addr && !same_ksym_owner(alias, found)) return -EEXIST;
+    }
+    *out_symbol = found;
+    return 0;
+}
+
 const eph_ksym_t *eph_kallsyms_resolve(const eph_kallsyms_t *ks,
                                        uint64_t addr,
                                        uint64_t *out_offset) {

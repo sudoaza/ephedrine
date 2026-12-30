@@ -21,10 +21,12 @@ def command(args, **kwargs):
     return subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=60, **kwargs)
 
 
-def btf(variable='proc_pid_operations', structure='ops', header_size=24):
+def btf(variable='proc_pid_operations', structure='ops', header_size=24, *,
+        callback_target=1, owner_target=0, variable_type=5, modifiers=(),
+        duplicate_structure=False, duplicate_variable=False):
     strings = b'\0'
     names = {}
-    for name in ['flags', 'callback', 'owner', structure, variable, 'int']:
+    for name in ['flags', 'callback', 'owner', structure, variable, 'int', 'alias']:
         names[name] = len(strings)
         strings += name.encode() + b'\0'
 
@@ -32,14 +34,24 @@ def btf(variable='proc_pid_operations', structure='ops', header_size=24):
         return struct.pack('<III', names.get(name, 0), kind << 24 | n, value)
 
     types = t('', 13, 0)  # 1, function prototype
-    types += t('', 2, 1)  # 2, callback pointer
+    types += t('', 2, callback_target)  # 2, callback pointer
     types += t('int', 1, 4) + struct.pack('<I', 32)  # 3
-    types += t('', 2, 0)  # 4, data pointer
-    types += t(structure, 4, 24, 3)  # 5, structure
-    types += struct.pack('<III', names['flags'], 3, 0)
-    types += struct.pack('<III', names['callback'], 2, 64)
-    types += struct.pack('<III', names['owner'], 4, 128)
-    types += t(variable, 14, 5) + struct.pack('<I', 1)  # 6, actual variable type
+    types += t('', 2, owner_target)  # 4, data pointer
+    ops = t(structure, 4, 24, 3)
+    ops += struct.pack('<III', names['flags'], 3, 0)
+    ops += struct.pack('<III', names['callback'], 2, 64)
+    ops += struct.pack('<III', names['owner'], 4, 128)
+    types += ops  # 5, structure
+    var = t(variable, 14, variable_type) + struct.pack('<I', 1)
+    types += var  # 6, actual variable type
+    # Additional modifiers start at ID 7, so fixtures can express invalid
+    # references, terminal void, or cycles without corrupting record framing.
+    for kind, target in modifiers:
+        types += t('alias', kind, target)
+    if duplicate_structure:
+        types += ops
+    if duplicate_variable:
+        types += var
     header = struct.pack('<HBBIIIII', 0xeb9f, 1, 0, header_size, 0, len(types), len(types), len(strings))
     return header.ljust(header_size, b'\0') + types + strings
 
@@ -61,6 +73,32 @@ class Regressions(unittest.TestCase):
             cls.objects.append(obj)
         cls.cli = cls.root / 'cli'
         result = command([*cls.flags, REPO / 'src/main.c', REPO / 'tests/cli_context.c', REPO / 'tests/sensor_placeholder.S', *cls.objects, '-Wl,--wrap=eph_ctx_init', '-o', cls.cli])
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+
+        # A larger build-time UAPI header must still accept the stable prefix.
+        # Testing runtime header sizes on a 24-byte build host cannot prove it.
+        shim = cls.root / 'extended-uapi/linux'
+        shim.mkdir(parents=True)
+        (shim / 'btf.h').write_text('''#define btf_header eph_system_btf_header
+#include_next <linux/btf.h>
+#undef btf_header
+struct btf_header {
+    __u16 magic;
+    __u8 version, flags;
+    __u32 hdr_len, type_off, type_len, str_off, str_len;
+    __u32 future_fields[16];
+};
+_Static_assert(sizeof(struct btf_header) > 24, "expanded test header required");
+''')
+        extended_btf = cls.root / 'extended_btf.o'
+        result = command([*cls.flags, '-I' + str(shim.parent), '-c', REPO / 'src/btf.c', '-o', extended_btf])
+        if result.returncode:
+            raise RuntimeError(result.stderr)
+        cls.extended_cli = cls.root / 'cli_extended_uapi'
+        result = command([*cls.flags, REPO / 'src/main.c', REPO / 'tests/cli_context.c', REPO / 'tests/sensor_placeholder.S',
+                          *[p for p in cls.objects if p.stem != 'btf'], extended_btf,
+                          '-Wl,--wrap=eph_ctx_init', '-o', cls.extended_cli])
         if result.returncode:
             raise RuntimeError(result.stderr)
         cls.watch = cls.root / 'watch_format'
@@ -101,9 +139,13 @@ class Regressions(unittest.TestCase):
         with self.symbols.open('a') as stream:
             stream.write(f'{BASE+offset:016x} {kind} {name}\n')
 
-    def scan(self, *args, offline=True):
+    def symbol_record_orders(self):
+        records = self.symbols.read_text().splitlines(keepends=True)
+        return [''.join(order) for order in (records, records[::-1], records[2:] + records[:2])]
+
+    def scan(self, *args, offline=True, cli=None):
         extra = ['--memdump', self.dump, '--kallsyms', self.symbols] if offline else []
-        run = command([self.cli, '--json', *extra, *args], env=self.env)
+        run = command([cli or self.cli, '--json', *extra, *args], env=self.env)
         return run, json.loads(run.stdout) if run.stdout else None
 
     def test_detector_error_fails_cli(self):
@@ -191,13 +233,13 @@ class Regressions(unittest.TestCase):
         self.assertEqual(run.returncode, 0)
         self.assertEqual(report['detectors'][0]['status'], 'SKIPPED')
 
-    def typed_ops(self, pointer=BASE + 0x100):
-        self.symbol('proc_pid_operations', 0x2000)
+    def typed_ops(self, pointer=BASE + 0x100, table='proc_pid_operations'):
+        self.symbol(table, 0x2000)
         self.symbol('following_data', 0x2018)
         struct.pack_into('<QQQQ', self.data, 0x2000, BASE + 0x300000, pointer, BASE + 0x400000, BASE + 0x500000)
         self.write_dump()
         path = self.files / 'kernel.btf'
-        path.write_bytes(btf())
+        path.write_bytes(btf(variable=table))
         return path
 
     def test_typed_ops_ignore_flags_owner_and_adjacent_data(self):
@@ -206,6 +248,8 @@ class Regressions(unittest.TestCase):
         self.assertEqual(run.returncode, 0)
         self.assertEqual(report['findings'], [])
         self.assertIn('callbacks=1', report['detectors'][0]['note'])
+        self.assertIn('variable_types=1 fallback_types=0', report['detectors'][0]['note'])
+        self.assertIn('proc_pid_operations: BTF variable type', report['detectors'][0]['coverage'])
 
     def test_typed_ops_detect_unexpected_callback(self):
         path = self.typed_ops(BASE + 0x900000)
@@ -222,6 +266,54 @@ class Regressions(unittest.TestCase):
             self.assertEqual(run.returncode, 0, size)
             self.assertIn('callbacks=1', report['detectors'][0]['note'])
 
+    def test_btf_prefix_is_independent_of_build_header_size(self):
+        path = self.typed_ops()
+        for size in (24, 32):
+            with self.subTest(input_header_size=size):
+                path.write_bytes(btf(header_size=size))
+                run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path, cli=self.extended_cli)
+                self.assertEqual(run.returncode, 0, report)
+                self.assertEqual(report['findings'], [])
+                self.assertIn('callbacks=1', report['detectors'][0]['note'])
+
+    def test_invalid_nonzero_pointer_targets_are_incomplete(self):
+        path = self.typed_ops()
+        for field in ('callback_target', 'owner_target'):
+            with self.subTest(field=field):
+                path.write_bytes(btf(**{field: 99}))
+                run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+                self.assertEqual(run.returncode, 1, report)
+                self.assertFalse(report['complete'])
+                self.assertEqual(report['findings'], [])
+                self.assertEqual(report['detectors'][0]['status'], 'DEGRADED')
+                self.assertIn('callbacks=0', report['detectors'][0]['note'])
+
+    def test_cyclic_pointer_target_modifiers_are_incomplete(self):
+        path = self.typed_ops()
+        # A self-referential TYPEDEF is a malformed modifier chain. A pointer
+        # pointing to itself would instead be a legitimate data-pointer type.
+        for field in ('callback_target', 'owner_target'):
+            with self.subTest(field=field):
+                path.write_bytes(btf(**{field: 7}, modifiers=((8, 7),)))
+                run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+                self.assertEqual(run.returncode, 1, report)
+                self.assertFalse(report['complete'])
+                self.assertEqual(report['findings'], [])
+                self.assertEqual(report['detectors'][0]['status'], 'DEGRADED')
+
+    def test_void_and_qualified_void_data_pointers_remain_accepted(self):
+        path = self.typed_ops()
+        targets = [(0, ()), (3, ())]
+        targets += [(7, ((kind, 0),)) for kind in (8, 9, 10, 11, 18)]
+        targets += [(7, ((8, 8), (10, 9), (18, 0)))]
+        for target, modifiers in targets:
+            with self.subTest(target=target, modifiers=modifiers):
+                path.write_bytes(btf(owner_target=target, modifiers=modifiers))
+                run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+                self.assertEqual(run.returncode, 0, report)
+                self.assertEqual(report['findings'], [])
+                self.assertIn('callbacks=1', report['detectors'][0]['note'])
+
     def test_typed_ops_without_btf_variable_use_declared_structure(self):
         for pointer, code in ((BASE + 0x100, 0), (BASE + 0x900000, 2)):
             path = self.typed_ops(pointer)
@@ -229,6 +321,46 @@ class Regressions(unittest.TestCase):
             run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
             self.assertEqual(run.returncode, code)
             self.assertIn('callbacks=1', report['detectors'][0]['note'])
+            self.assertIn('variable_types=0 fallback_types=1', report['detectors'][0]['note'])
+            self.assertIn('proc_pid_operations: declared fallback struct=file_operations', report['detectors'][0]['coverage'])
+
+    def test_declared_fallback_covers_inode_and_network_tables(self):
+        for table, structure in [('proc_root_inode_operations', 'inode_operations'),
+                                 ('tcp4_seq_ops', 'seq_operations')]:
+            with self.subTest(table=table):
+                self.symbols.write_text(f'{BASE:016x} T _stext\n{BASE+0x1000:016x} T _etext\n')
+                path = self.typed_ops(table=table)
+                path.write_bytes(btf('unrelated_percpu', structure))
+                run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+                self.assertEqual(run.returncode, 0, report)
+                self.assertIn('variable_types=0 fallback_types=1', report['detectors'][0]['note'])
+                self.assertIn(f'{table}: declared fallback struct={structure}', report['detectors'][0]['coverage'])
+                for name in ['proc_root_operations', 'proc_root_inode_operations',
+                             'proc_tgid_base_operations', 'proc_pid_operations',
+                             'tcp4_seq_ops', 'tcp6_seq_ops', 'udp_seq_ops', 'udp6_seq_ops']:
+                    reason = 'declared fallback' if name == table else 'not present'
+                    self.assertIn(f'{name}: {reason}', report['detectors'][0]['coverage'])
+
+    def test_ambiguous_named_structure_cannot_supply_fallback(self):
+        path = self.typed_ops()
+        path.write_bytes(btf('unrelated_percpu', 'file_operations', duplicate_structure=True))
+        run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+        self.assertEqual(run.returncode, 1, report)
+        self.assertFalse(report['complete'])
+        self.assertEqual(report['findings'], [])
+        self.assertIn('variable_types=0 fallback_types=0', report['detectors'][0]['note'])
+
+    def test_malformed_matching_variable_cannot_use_named_fallback(self):
+        path = self.typed_ops()
+        for options in ({'variable_type': 0}, {'variable_type': 99},
+                        {'variable_type': 3}, {'duplicate_variable': True}):
+            with self.subTest(options=options):
+                path.write_bytes(btf(structure='file_operations', **options))
+                run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+                self.assertEqual(run.returncode, 1, report)
+                self.assertFalse(report['complete'])
+                self.assertEqual(report['findings'], [])
+                self.assertIn('variable_types=0 fallback_types=0', report['detectors'][0]['note'])
 
     def test_unknown_variable_and_structure_is_incomplete(self):
         path = self.typed_ops()
@@ -244,6 +376,81 @@ class Regressions(unittest.TestCase):
         run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
         self.assertEqual(run.returncode, 1)
         self.assertEqual(report['findings'], [])
+        self.assertIn('module_tables=1 ambiguous_tables=0', report['detectors'][0]['note'])
+        self.assertIn('proc_pid_operations: skipped module owner=fixture', report['detectors'][0]['coverage'])
+
+    def test_conflicting_same_address_alias_is_incomplete_in_every_order(self):
+        path = self.typed_ops(BASE + 0x900000)
+        self.symbol('same_address_alias\t[fixture]', 0x2000)
+        for records in self.symbol_record_orders():
+            self.symbols.write_text(records)
+            run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+            self.assertEqual(run.returncode, 1, report)
+            self.assertFalse(report['complete'])
+            self.assertEqual(report['findings'], [])
+            self.assertEqual(report['detectors'][0]['status'], 'DEGRADED')
+            self.assertIn('ambiguous_tables=1', report['detectors'][0]['note'])
+            self.assertIn('proc_pid_operations: skipped ambiguous symbol address/owner', report['detectors'][0]['coverage'])
+
+    def test_conflicting_named_duplicates_are_incomplete_in_every_order(self):
+        path = self.typed_ops(BASE + 0x900000)
+        original = self.symbols.read_text()
+        for address, owner in [(BASE + 0x2040, ''), (BASE + 0x2000, '\t[fixture]'), (0, '')]:
+            self.symbols.write_text(original + f'{address:016x} D proc_pid_operations{owner}\n')
+            for records in self.symbol_record_orders():
+                with self.subTest(address=hex(address), owner=owner, records=records):
+                    self.symbols.write_text(records)
+                    run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+                    self.assertEqual(run.returncode, 1, report)
+                    self.assertFalse(report['complete'])
+                    self.assertEqual(report['findings'], [])
+                    self.assertIn('ambiguous_tables=1', report['detectors'][0]['note'])
+
+    def test_consistent_aliases_and_identical_duplicates_are_accepted_in_every_order(self):
+        path = self.typed_ops()
+        self.symbol('proc_pid_operations', 0x2000)
+        self.symbol('same_address_core_alias', 0x2000)
+        orders = self.symbol_record_orders()
+        for pointer, code in [(BASE + 0x100, 0), (BASE + 0x900000, 2)]:
+            struct.pack_into('<Q', self.data, 0x2008, pointer)
+            self.write_dump()
+            for records in orders:
+                with self.subTest(pointer=hex(pointer), records=records):
+                    self.symbols.write_text(records)
+                    run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+                    self.assertEqual(run.returncode, code, report)
+                    self.assertTrue(report['complete'])
+                    self.assertIn('callbacks=1', report['detectors'][0]['note'])
+                    self.assertIn('ambiguous_tables=0', report['detectors'][0]['note'])
+                    self.assertEqual([f['severity'] for f in report['findings']], ['CRITICAL'] if code else [])
+
+    def test_known_zero_address_table_keeps_partial_scan_incomplete(self):
+        path = self.typed_ops()
+        with self.symbols.open('a') as stream:
+            stream.write('0000000000000000 D tcp4_seq_ops\n0000000000000000 D unrelated_redacted_symbol\t[fixture]\n')
+        for records in self.symbol_record_orders():
+            self.symbols.write_text(records)
+            run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+            self.assertEqual(run.returncode, 1, report)
+            self.assertFalse(report['complete'])
+            self.assertEqual(report['findings'], [])
+            self.assertEqual(report['detectors'][0]['status'], 'DEGRADED')
+            self.assertIn('callbacks=1', report['detectors'][0]['note'])
+            self.assertIn('ambiguous_tables=0', report['detectors'][0]['note'])
+            self.assertIn('tcp4_seq_ops: skipped address unavailable', report['detectors'][0]['coverage'])
+
+    def test_core_alert_and_module_skip_retain_critical_and_partial_exit(self):
+        path = self.typed_ops(BASE + 0x900000)
+        self.symbol('udp6_seq_ops\t[fixture]', 0x2040)
+        self.symbol('following_module_data', 0x2058)
+        run, report = self.scan('-d', 'oob_vfs_ops_integrity', '--btf', path)
+        self.assertEqual(run.returncode, 3, report)
+        self.assertFalse(report['complete'])
+        self.assertEqual([f['severity'] for f in report['findings']], ['CRITICAL'])
+        self.assertIn('proc_pid_operations+0x8', report['findings'][0]['artifact'])
+        self.assertEqual(report['detectors'][0]['status'], 'DEGRADED')
+        self.assertIn('callbacks=1', report['detectors'][0]['note'])
+        self.assertIn('udp6_seq_ops: skipped module owner=fixture', report['detectors'][0]['coverage'])
 
     def test_missing_type_metadata_is_incomplete(self):
         self.typed_ops()

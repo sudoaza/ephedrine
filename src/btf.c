@@ -38,6 +38,31 @@ static const struct btf_type *btf_resolve(const btf_view_t *view, uint32_t id) {
     return NULL;
 }
 
+/* Pointers may legally reach void through qualifiers and typedefs. Keep that
+ * terminal distinct from an invalid ID, modifier cycle, or exhausted bound. */
+static int btf_pointer_target(const btf_view_t *view, uint32_t id,
+                              const struct btf_type **target) {
+    *target = NULL;
+    for (unsigned int depth = 0; depth < 32; depth++) {
+        if (!id) return 0;
+        if (id > view->count) return -EINVAL;
+        const struct btf_type *t = view->ids[id];
+        switch (BTF_INFO_KIND(t->info)) {
+        case BTF_KIND_TYPEDEF:
+        case BTF_KIND_VOLATILE:
+        case BTF_KIND_CONST:
+        case BTF_KIND_RESTRICT:
+        case BTF_KIND_TYPE_TAG:
+            id = t->type;
+            break;
+        default:
+            *target = t;
+            return 0;
+        }
+    }
+    return id ? -EINVAL : 0;
+}
+
 /* BTF records are validated before any ID or member is dereferenced. */
 static int btf_index(btf_view_t *view, size_t type_size) {
     size_t offset = 0;
@@ -220,9 +245,12 @@ int eph_btf_member(const eph_btf_t *btf, const char *structure,
 
 int eph_btf_callbacks(const char *path, const char *variable, const char *structure,
                       size_t *object_size, size_t *offsets, size_t capacity,
-                      size_t *count) {
-    *object_size = 0;
-    *count = 0;
+                      size_t *count, bool *used_fallback) {
+    if (used_fallback) *used_fallback = false;
+    if (object_size) *object_size = 0;
+    if (count) *count = 0;
+    if (!object_size || !count || !path || !*path || !variable || !*variable || (!offsets && capacity)) return -EINVAL;
+    bool fallback = false;
     eph_btf_t *btf = NULL;
     int rc = eph_btf_open(&btf, path);
     if (rc < 0) return rc;
@@ -236,8 +264,12 @@ int eph_btf_callbacks(const char *path, const char *variable, const char *struct
         object = btf_resolve(&view, t->type);
         if (!object) { rc = -EINVAL; goto done; }
     }
-    /* Kernels commonly emit BTF variables only for per-CPU data. */
-    if (!object) object = named_structure(btf, structure);
+    /* A named structure is only a fallback when no matching variable exists.
+     * Malformed matching variables have already failed above. */
+    if (!object && structure && *structure) {
+        object = named_structure(btf, structure);
+        fallback = object != NULL;
+    }
     if (!object || BTF_INFO_KIND(object->info) != BTF_KIND_STRUCT) { rc = -ENOENT; goto done; }
     *object_size = object->size;
     const struct btf_member *members = (const struct btf_member *)(object + 1);
@@ -245,7 +277,10 @@ int eph_btf_callbacks(const char *path, const char *variable, const char *struct
         const struct btf_type *ptr = btf_resolve(&view, members[i].type);
         if (!ptr) { rc = -EINVAL; goto done; }
         if (BTF_INFO_KIND(ptr->info) != BTF_KIND_PTR) continue;
-        const struct btf_type *target = btf_resolve(&view, ptr->type);
+        /* Type zero is a valid void pointee. A nonzero unresolvable target is
+         * malformed metadata, not evidence that the member is a data pointer. */
+        const struct btf_type *target = NULL;
+        if (btf_pointer_target(&view, ptr->type, &target) < 0) { rc = -EINVAL; goto done; }
         if (!target || BTF_INFO_KIND(target->info) != BTF_KIND_FUNC_PROTO) continue;
         uint32_t bits = members[i].offset;
         if (BTF_INFO_KFLAG(object->info)) {
@@ -260,6 +295,7 @@ int eph_btf_callbacks(const char *path, const char *variable, const char *struct
     rc = *count ? 0 : -ENOENT;
 done:
     if (rc < 0) { *count = 0; *object_size = 0; }
+    else if (used_fallback) *used_fallback = fallback;
     eph_btf_close(btf);
     return rc;
 }

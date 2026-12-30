@@ -84,6 +84,11 @@ typedef struct {
 int  eph_kallsyms_load(eph_kallsyms_t *ks, const char *path);
 void eph_kallsyms_free(eph_kallsyms_t *ks);
 bool eph_kallsyms_find(const eph_kallsyms_t *ks, const char *name, uint64_t *out_addr);
+/* Exact named entry with consistent address/ownership metadata. Identical duplicate
+ * records and consistent nonzero-address aliases are accepted; conflicts return
+ * -EEXIST. A zero-address record is returned as present but unavailable for reads. */
+int eph_kallsyms_lookup_exact(const eph_kallsyms_t *ks, const char *name,
+                              const eph_ksym_t **out_symbol);
 const eph_ksym_t *eph_kallsyms_resolve(const eph_kallsyms_t *ks,
                                        uint64_t addr,
                                        uint64_t *out_offset);
@@ -128,10 +133,11 @@ int  eph_vmlinux_read_sym(const char *vmlinux_path,
                           size_t *out_len);
 
 /* Typed callback offsets from a BTF variable's type, or from the named kernel
- * structure when BTF has no entry for that variable. */
+ * structure when BTF has no entry for that variable. used_fallback is optional
+ * and identifies successful named-structure resolution rather than VAR binding. */
 int eph_btf_callbacks(const char *path, const char *variable, const char *structure,
                       size_t *object_size, size_t *offsets, size_t capacity,
-                      size_t *count);
+                      size_t *count, bool *used_fallback);
 
 /* --- Findings and report --- */
 
